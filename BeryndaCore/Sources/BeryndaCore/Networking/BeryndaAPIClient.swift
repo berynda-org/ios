@@ -155,7 +155,7 @@ public actor BeryndaAPIClient {
         request.setValue(UUID().uuidString, forHTTPHeaderField: "X-Request-ID")
 
         var bearerToken = await authorizationSession?.accessToken()
-        if let token = bearerToken, AuthTokens.isValidJWT(token) {
+        if let token = bearerToken, AuthTokens.isValidAccessToken(token) {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         } else {
             bearerToken = nil
@@ -225,7 +225,7 @@ public actor BeryndaAPIClient {
                         let refreshed = try await authorizationSession.refreshAccessToken(
                             rejectedAccessToken: rejectedAccessToken
                         )
-                        guard AuthTokens.isValidJWT(refreshed) else {
+                        guard AuthTokens.isValidAccessToken(refreshed) else {
                             throw SessionError.invalidToken
                         }
                         bearerToken = refreshed
