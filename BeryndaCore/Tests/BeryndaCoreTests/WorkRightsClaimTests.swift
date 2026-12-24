@@ -20,13 +20,13 @@ final class WorkRightsClaimTests: XCTestCase {
     }
 
     func testExplicitPermissionsUseServerRegimeNamesIndependentlyOfPublicDomain() throws {
-        for claim in [WorkRightsClaim.openLicense, .byPermission, .selfPublished] {
+        for claim in [WorkRightsClaim.openLicense, .selfPublished] {
             XCTAssertEqual(try decode(summary: claim.rawValue, status: "unknown").rightsClaim, claim)
         }
     }
 
     func testUnclearOrUnsupportedRegimesDoNotCreateRightsClaims() throws {
-        for summary in [nil, "none", "mixed", "external_link", "future_regime"] as [String?] {
+        for summary in [nil, "none", "mixed", "by_permission", "external_link", "future_regime"] as [String?] {
             XCTAssertNil(try decode(summary: summary, status: "confirmed").rightsClaim)
         }
     }

@@ -1320,17 +1320,6 @@
         }
       }
     },
-    "Дозволено правовласником": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Permitted by the rights holder"
-          }
-        }
-      }
-    },
     "Доповідь": {
       "extractionState": "manual",
       "localizations": {
@@ -2131,17 +2120,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Not found."
-          }
-        }
-      }
-    },
-    "Матеріали опубліковано з дозволу правовласника; умови можуть відрізнятися для окремих видань.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Published with the rights holder’s permission; terms may differ between editions."
           }
         }
       }

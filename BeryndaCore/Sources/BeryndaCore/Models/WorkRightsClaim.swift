@@ -2,10 +2,11 @@ import Foundation
 
 /// Rights labels that can be supported by the catalog response. Imported file
 /// regimes alone do not establish that a work is in the public domain.
+/// `by_permission` is deliberately absent: imports use it only to keep files
+/// view-only, so it is no evidence that a rights holder gave permission.
 public enum WorkRightsClaim: String, Sendable {
     case publicDomain = "public_domain"
     case openLicense = "open_license"
-    case byPermission = "by_permission"
     case selfPublished = "self_published"
 
     public init?(rightsSummary: String?, pdStatus: String?) {
