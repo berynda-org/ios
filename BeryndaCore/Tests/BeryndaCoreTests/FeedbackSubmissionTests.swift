@@ -44,6 +44,20 @@ final class FeedbackSubmissionTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    func testSupportCountsServerCharacters() throws {
+        let over = String(repeating: "a\u{0301}", count: 2501)
+        XCTAssertEqual(over.unicodeScalars.count, 5002)
+        XCTAssertThrowsError(try FeedbackSubmission.support(message: over, email: nil, isSignedIn: true, context: context))
+        XCTAssertThrowsError(try FeedbackSubmission.rating(4, comment: over, context: context))
+        for size in [10, 4999, 5000] {
+            let text = String(repeating: "a\u{0301}", count: size / 2) + (size % 2 == 1 ? "x" : "")
+            let sent = try FeedbackSubmission.support(message: text, email: nil, isSignedIn: true, context: context)
+            XCTAssertEqual(sent.message.unicodeScalars.count, size)
+        }
+        let short = String(repeating: "\u{1F33B}", count: 9)
+        XCTAssertThrowsError(try FeedbackSubmission.support(message: short, email: nil, isSignedIn: true, context: context))
+    }
+
     func testSignedInRatingLeavesNameAndEmailToTheServer() throws {
         let submission = try FeedbackSubmission.rating(5, comment: "  Дуже зручно \n", context: context)
         let body = try json(submission)

@@ -40,6 +40,7 @@ final class FeedbackViewModel: ObservableObject {
         self.context = context
     }
 
+    var messageLength: Int { message.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count }
     var maximumMessageLength: Int { FeedbackSubmission.maximumMessageLength }
 
     func send() async {

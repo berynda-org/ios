@@ -53,6 +53,9 @@ final class ReaderViewModel: ObservableObject {
     private let session: SessionController
     private let account: AccountViewModel
     private let localPositions: LocalReadingPositionStore
+    private let openingSession: UUID
+    private var historyGeneration: UUID?
+    private var resumePosition: ReadingPosition?
     /// Where a position that could not be sent waits for the network.
     private let offline: OfflineSync?
     private var pageTask: Task<Void, Never>?
@@ -110,6 +113,7 @@ final class ReaderViewModel: ObservableObject {
         self.repository = repository
         self.session = session
         self.account = account
+        self.openingSession = account.sessionID
         self.localPositions = localPositions
         self.offline = offline
     }
@@ -124,6 +128,7 @@ final class ReaderViewModel: ObservableObject {
     func load() async {
         phase = .loading
         do {
+            if historyGeneration == nil { historyGeneration = await localPositions.historyGeneration }
             let readerInfo = try await repository.info(fileID: fileID)
             guard readerInfo.rights.canRead else {
                 throw ReaderFailure.restricted(
@@ -132,7 +137,14 @@ final class ReaderViewModel: ObservableObject {
             }
             info = readerInfo
             let local = await localPositions.position(for: fileID)
-            restoredLocator = readerInfo.readingPosition?.locator ?? local?.locator
+            resumePosition = readerInfo.readingPosition
+            if let offline, let owner = account.profile?.id, account.profile?.readingHistoryEnabled == true {
+                resumePosition = await offline.outbox.resumePosition(
+                    ownerID: owner, fileID: fileID, remote: readerInfo.readingPosition
+                )
+            }
+            guard account.sessionID == openingSession else { throw CancellationError() }
+            restoredLocator = resumePosition?.locator ?? local?.locator
             currentPage = restoredPage(from: readerInfo, local: local)
             try await loadContent(for: readerInfo, local: local)
             phase = .loaded
@@ -422,7 +434,7 @@ final class ReaderViewModel: ObservableObject {
                 in: response.body,
                 offsets: response.pageOffsets
             )
-            let restoredOffset = restoredTextOffset(from: info, local: local)
+            let restoredOffset = restoredTextOffset(local: local)
             textOffset = min(max(restoredOffset ?? 0, 0), textLength)
             if supportsTextPaging {
                 // A `char` place (from the web reader or a char link) opens
@@ -589,8 +601,8 @@ final class ReaderViewModel: ObservableObject {
             return min(max(initialPage, 1), max(info.totalPages ?? initialPage, 1))
         }
         let remotePage: Int?
-        if info.readingPosition?.positionType == "page",
-           let positionValue = info.readingPosition?.positionValue {
+        if resumePosition?.positionType == "page",
+           let positionValue = resumePosition?.positionValue {
             remotePage = Int(positionValue)
         } else {
             remotePage = nil
@@ -607,10 +619,10 @@ final class ReaderViewModel: ObservableObject {
     /// kept on the device. An explicit page link is not a text offset, and a
     /// `page` position for a text without server pages was never a real
     /// place (older builds always wrote page 1), so neither counts.
-    private func restoredTextOffset(from info: ReaderInfo, local: LocalReadingPosition?) -> Int? {
+    private func restoredTextOffset(local: LocalReadingPosition?) -> Int? {
         if let initialCharOffset { return initialCharOffset }
         if initialPage != nil { return nil }
-        if let position = info.readingPosition, position.positionType == "char" {
+        if let position = resumePosition, position.positionType == "char" {
             return Int(position.positionValue)
         }
         return local?.charOffset
@@ -626,7 +638,9 @@ final class ReaderViewModel: ObservableObject {
     }
 
     private func persistPosition() async {
-        guard let info, phase.isLoaded else { return }
+        guard let info, phase.isLoaded, account.sessionID == openingSession,
+              let historyGeneration, await localPositions.historyGeneration == historyGeneration,
+              account.sessionID == openingSession else { return }
         guard account.profile?.readingHistoryEnabled != false, !serverDeclinedToRecord else {
             await localPositions.clearAll()
             return
@@ -639,12 +653,12 @@ final class ReaderViewModel: ObservableObject {
         }
         if info.resource == .epub {
             guard let locator = bookmarkLocator else { return }
-            await localPositions.save(page: 1, totalPages: nil, locator: locator, for: fileID)
+            await localPositions.save(page: 1, totalPages: nil, locator: locator, for: fileID, ifGeneration: historyGeneration)
         } else {
-            await localPositions.save(page: page, totalPages: total, for: fileID)
+            await localPositions.save(page: page, totalPages: total, for: fileID, ifGeneration: historyGeneration)
         }
 
-        guard await session.state() == .authenticated else { return }
+        guard await session.state() == .authenticated, account.sessionID == openingSession else { return }
 
         // A publication has no page number of its own — `currentPage` never
         // leaves 1 — so it sends a locator, the shape the web reader can also
@@ -698,9 +712,9 @@ extension ReaderViewModel {
             page: page,
             totalPages: (serverTextPages ?? textLayout)?.pageCount,
             charOffset: offset,
-            for: fileID
+            for: fileID, ifGeneration: historyGeneration
         )
-        guard await session.state() == .authenticated else { return }
+        guard await session.state() == .authenticated, account.sessionID == openingSession else { return }
         let progress = TextPageMap(pageStarts: [0], textLength: textLength).progressPercent(at: offset)
         let recorded = await sendPosition(ReadingPositionUpdate(
             positionType: "char",
@@ -720,14 +734,20 @@ extension ReaderViewModel {
     fileprivate func sendPosition(_ update: ReadingPositionUpdate) async -> Bool {
         let sessionID = account.sessionID
         let owner = account.profile?.id
+        let reachedAt = Date()
         do {
-            return try await repository.savePosition(
+            let recorded = try await repository.savePosition(
                 fileID: fileID,
                 positionType: update.positionType,
                 positionValue: update.positionValue,
                 progressPercent: update.progressPercent,
                 totalPages: update.totalPages
             )
+            guard account.sessionID == sessionID else { return true }
+            if recorded, let owner {
+                await offline?.outbox.retirePosition(ownerID: owner, fileID: fileID, through: reachedAt)
+            }
+            return recorded
         } catch is CancellationError {
             return true
         } catch {
@@ -735,7 +755,7 @@ extension ReaderViewModel {
                account.sessionID == sessionID, account.profile?.id == owner,
                account.profile?.readingHistoryEnabled != false {
                 await offline.enqueue(
-                    .readingPosition(fileID: fileID, update: update, clientUpdatedAt: Date()),
+                    .readingPosition(fileID: fileID, update: update, clientUpdatedAt: reachedAt),
                     ownerID: owner
                 )
             }

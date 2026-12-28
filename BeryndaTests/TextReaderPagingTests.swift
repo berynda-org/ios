@@ -132,6 +132,45 @@ final class TextReaderPagingTests: XCTestCase {
         XCTAssertEqual(model.bookmarkCharOffset, 16)
     }
 
+    func testReaderFlushAfterSignOutCannotRecreateLocalHistory() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalReadingPositionStore(directory: directory)
+        let account = try await signedInAccount(store: store, directory: directory)
+        let repository = TextPositionStub(body: String(repeating: "a", count: 100))
+        let model = ReaderViewModel(fileID: fileID, initialCharOffset: 32, repository: repository,
+            session: account.session, account: account.model, localPositions: store)
+        await model.load()
+        await model.flushPosition()
+        await account.model.signOut()
+        let cleared = await store.position(for: fileID)
+        XCTAssertNil(cleared)
+        await model.flushPosition()
+        let restored = await store.position(for: fileID)
+        XCTAssertNil(restored?.charOffset)
+    }
+
+    func testResumeHonorsUnsentPositionBeforeRemote() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalReadingPositionStore(directory: directory)
+        let account = try await signedInAccount(store: store, directory: directory)
+        let owner = try XCTUnwrap(account.model.profile?.id)
+        let repo = TextPositionStub(body: String(repeating: "a", count: 100),
+            readingPosition: #"{"position_type":"char","position_value":"10","last_read_at":"2020-01-01T00:00:00Z"}"#)
+        let queue = MutationOutbox(fileURL: nil)
+        let offline = OfflineSync(outbox: queue, library: OfflineLibrary(directory: directory), sender: nil,
+            statusChecker: nil, source: repo, localPositions: store, account: account.model)
+        await store.save(page: 1, totalPages: nil, charOffset: 70, for: fileID)
+        await queue.enqueue(.readingPosition(fileID: fileID, update: ReadingPositionUpdate(
+            positionType: "char", positionValue: "70", progressPercent: 70, totalPages: nil),
+            clientUpdatedAt: Date()), ownerID: owner)
+        let model = ReaderViewModel(fileID: fileID, repository: repo, session: account.session,
+            account: account.model, localPositions: store, offline: offline)
+        await model.load()
+        XCTAssertEqual(model.textOffset, 70)
+    }
+
     func testRemoteCharPositionOpensOnThePageHoldingIt() async throws {
         let body = String(repeating: "абвгд", count: 10)
         let repository = TextPositionStub(

@@ -106,7 +106,7 @@ public struct FeedbackSubmission: Encodable, Equatable, Sendable {
     ) throws -> FeedbackSubmission {
         guard let rating, (1...5).contains(rating) else { throw FeedbackValidationError.ratingRequired }
         let message = comment.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard message.count <= maximumMessageLength else {
+        guard message.unicodeScalars.count <= maximumMessageLength else {
             throw FeedbackValidationError.messageTooLong(maximum: maximumMessageLength)
         }
         return FeedbackSubmission(
@@ -128,10 +128,10 @@ public struct FeedbackSubmission: Encodable, Equatable, Sendable {
         context: FeedbackAppContext
     ) throws -> FeedbackSubmission {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.count >= minimumSupportMessageLength else {
+        guard text.unicodeScalars.count >= minimumSupportMessageLength else {
             throw FeedbackValidationError.messageTooShort(minimum: minimumSupportMessageLength)
         }
-        guard text.count <= maximumMessageLength else {
+        guard text.unicodeScalars.count <= maximumMessageLength else {
             throw FeedbackValidationError.messageTooLong(maximum: maximumMessageLength)
         }
         let address = try optionalEmail(email)

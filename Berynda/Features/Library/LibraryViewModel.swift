@@ -36,6 +36,7 @@ final class LibraryViewModel: ObservableObject {
     @Published private(set) var isMutating = false
     @Published private(set) var publicCollections: [PublicCollectionSummary] = []
     @Published private(set) var discoveryError: String?
+    private var loadGeneration = 0
     private let repository: any LibraryRepository
     private let account: AccountViewModel
     private let offline: OfflineSync?
@@ -88,6 +89,8 @@ final class LibraryViewModel: ObservableObject {
 
     @discardableResult
     private func load(keepingSnapshot: Bool) async -> Error? {
+        loadGeneration += 1
+        let generation = loadGeneration
         let session = account.sessionID
         guard account.state == .authenticated else {
             state = .signedOut
@@ -103,7 +106,7 @@ final class LibraryViewModel: ObservableObject {
             async let lists = repository.bibliographyLists()
             async let saved = repository.savedCollections()
             let values = try await (recent, lists, saved)
-            guard session == account.sessionID, account.state == .authenticated else { return nil }
+            guard generation == loadGeneration, session == account.sessionID, account.state == .authenticated else { return nil }
             state = .loaded(
                 continueReading: account.profile?.readingHistoryEnabled == false ? Self.hiddenHistory : values.0,
                 lists: values.1,
@@ -113,7 +116,7 @@ final class LibraryViewModel: ObservableObject {
         } catch is CancellationError {
             return nil
         } catch {
-            guard session == account.sessionID, account.state == .authenticated else { return nil }
+            guard generation == loadGeneration, session == account.sessionID, account.state == .authenticated else { return nil }
             state = .failed(error.localizedDescription)
             return error
         }
@@ -297,13 +300,29 @@ final class LibraryViewModel: ObservableObject {
         }
         isMutating = true
         defer { isMutating = false }
+        let session = account.sessionID
+        let owner = account.profile?.id
+        let createKey = IdempotencyKey.make()
+        let itemKey = IdempotencyKey.make()
+        var createdID: UUID?
         do {
-            let list = try await repository.createList(title: clean)
-            _ = try await repository.addWork(workID, toList: list.id)
+            let list = try await repository.keyed(createKey).createList(title: clean)
+            guard session == account.sessionID else { return .signInRequired }
+            createdID = list.id
+            _ = try await repository.keyed(itemKey).addWork(workID, toList: list.id)
             await reload()
             return .saved
         } catch {
-            // The list may exist even if adding the work to it failed.
+            guard session == account.sessionID else { return .signInRequired }
+            // Once creation is confirmed only the item POST needs replay.
+            let mutation: PendingMutation = if let createdID {
+                .addWork(listID: createdID, workID: workID)
+            } else {
+                .createListWithWork(title: clean, workID: workID, itemKey: itemKey)
+            }
+            if let queued = await queueIfOffline(
+                error, key: createdID == nil ? createKey : itemKey, owner: owner, mutation
+            ) { return queued }
             await reload()
             return .failed(error.localizedDescription)
         }

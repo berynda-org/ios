@@ -113,6 +113,7 @@ final class PeriodicalViewModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var expandedYears: Set<Int> = []
+    private var issueRequests: [Int: UUID] = [:]
     @Published private(set) var issuesByYear: [Int: IssuesState] = [:]
     let identifier: String
     let fallbackName: String
@@ -164,15 +165,20 @@ final class PeriodicalViewModel: ObservableObject {
     }
 
     func loadIssues(for year: Int) async {
+        let request = UUID()
+        issueRequests[year] = request
         issuesByYear[year] = .loading
+        let result: IssuesState?
         do {
-            let issues = try await repository.periodicalIssues(identifier: identifier, year: year)
-            issuesByYear[year] = .loaded(issues)
+            result = .loaded(try await repository.periodicalIssues(identifier: identifier, year: year))
         } catch is CancellationError {
-            issuesByYear[year] = nil
+            result = nil
         } catch {
-            issuesByYear[year] = .failed(error.localizedDescription)
+            result = .failed(error.localizedDescription)
         }
+        guard issueRequests[year] == request else { return }
+        issueRequests[year] = nil
+        issuesByYear[year] = result
     }
 
     private func fetchRecord(needed: Bool) async -> PeriodicalSummary? {

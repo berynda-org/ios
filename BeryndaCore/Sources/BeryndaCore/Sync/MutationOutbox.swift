@@ -65,6 +65,7 @@ public enum PendingMutation: Codable, Sendable, Equatable {
     /// position from another device is not overwritten by a late flush.
     case readingPosition(fileID: UUID, update: ReadingPositionUpdate, clientUpdatedAt: Date)
     case createList(title: String)
+    case createListWithWork(title: String, workID: UUID, itemKey: String)
     case renameList(id: UUID, title: String)
     case deleteList(id: UUID)
     case addWork(listID: UUID, workID: UUID)
@@ -151,6 +152,31 @@ public actor MutationOutbox {
         return support
             .appendingPathComponent("Berynda", isDirectory: true)
             .appendingPathComponent("outbox.json", isDirectory: false)
+    }
+
+    /// Only this owner's pending position competes with the live reader response.
+    public func resumePosition(ownerID: UUID, fileID: UUID, remote: ReadingPosition?) -> ReadingPosition? {
+        loadIfNeeded()
+        guard let entry = queue.last(where: { $0.ownerID == ownerID && $0.mutation.positionFileID == fileID }),
+              case let .readingPosition(_, update, time) = entry.mutation else { return remote }
+        if let stamp = remote?.lastReadAt {
+            let formatter = ISO8601DateFormatter()
+            let whole = formatter.date(from: stamp)
+            formatter.formatOptions.insert(.withFractionalSeconds)
+            if let date = whole ?? formatter.date(from: stamp), date > time { return remote }
+        }
+        return ReadingPosition(
+            positionType: update.positionType, positionValue: update.positionValue,
+            progressPercent: update.progressPercent, totalPages: update.totalPages,
+            lastReadAt: ReadingPositionUpdate.timestamp(time)
+        )
+    }
+
+    public func retirePosition(ownerID: UUID, fileID: UUID, through time: Date) {
+        loadIfNeeded()
+        guard let entry = queue.first(where: { $0.ownerID == ownerID && $0.mutation.positionFileID == fileID }),
+              case let .readingPosition(_, _, recordedAt) = entry.mutation, recordedAt <= time else { return }
+        remove(entry.id)
     }
 
     public func entries() -> [OutboxEntry] {

@@ -54,6 +54,21 @@ final class LibraryListEditingTests: XCTestCase {
         XCTAssertEqual(refreshed.recentlyRead.count, 1)
     }
 
+    func testOldSnapshotCannotRevertCommittedRename() async throws {
+        let repository = ListEditingRepositoryStub(lists: [ListFixture(id: listID, title: "Old", items: [])])
+        let library = await makeLibraryModel(repository: repository)
+        await library.load()
+        await repository.holdNextListsFetch()
+        let older = Task { await library.load() }
+        await repository.waitUntilListsFetchIsHeld()
+        let result = await library.renameList(id: listID, title: "Fresh")
+        XCTAssertEqual(result, .saved)
+        XCTAssertEqual(library.lists.first?.title, "Fresh")
+        await repository.releaseHeldListsFetch()
+        await older.value
+        XCTAssertEqual(library.lists.first?.title, "Fresh")
+    }
+
     func testSignOutDropsPrivateListTitlesImmediately() async throws {
         let repository = ListEditingRepositoryStub(lists: [ListFixture(id: listID, title: "Private A", items: [])])
         let library = await makeLibraryModel(repository: repository)
@@ -444,6 +459,7 @@ private actor ListEditingRepositoryStub: LibraryRepository {
     }
 
     func bibliographyLists() async throws -> [BibliographyList] {
+        let snapshot = lists
         if holdsNextListsFetch {
             holdsNextListsFetch = false
             await withCheckedContinuation { continuation in
@@ -453,7 +469,7 @@ private actor ListEditingRepositoryStub: LibraryRepository {
                 waiters.forEach { $0.resume() }
             }
         }
-        return try lists.map { try LibraryFixtures.list($0) }
+        return try snapshot.map { try LibraryFixtures.list($0) }
     }
 
     func createList(title: String) async throws -> BibliographyList {

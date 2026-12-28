@@ -77,11 +77,11 @@ struct FeedbackFormView: View {
         } header: {
             model.kind == .rating ? Text("Коментар (необов’язково)") : Text("Повідомлення")
         } footer: {
-            Text(verbatim: "\(model.message.count) / \(model.maximumMessageLength)")
+            Text(verbatim: "\(model.messageLength) / \(model.maximumMessageLength)")
                 .foregroundStyle(
-                    model.message.count > model.maximumMessageLength ? Color.red : BeryndaColor.mutedInk
+                    model.messageLength > model.maximumMessageLength ? Color.red : BeryndaColor.mutedInk
                 )
-                .accessibilityLabel(L("Символів: \(model.message.count) з \(model.maximumMessageLength)"))
+                .accessibilityLabel(L("Символів: \(model.messageLength) з \(model.maximumMessageLength)"))
         }
 
         contactSection

@@ -8,6 +8,20 @@ import XCTest
 /// stayed pinned under the reading switch.
 @MainActor
 final class CatalogRefreshTests: XCTestCase {
+    func testReopenedYearIgnoresEarlierFailure() async throws {
+        let repo = RefreshStub()
+        let model = PeriodicalViewModel(identifier: "paper", name: "Paper", repository: repo)
+        await repo.holdNextRequest()
+        let slow = Task { await model.toggle(2020) }
+        await repo.waitForHeldRequest()
+        await model.toggle(2020)
+        await model.toggle(2020)
+        guard case .loaded = model.issuesByYear[2020] else { return XCTFail("Missing fresh issues") }
+        await repo.release(with: .works([]))
+        await slow.value
+        guard case .loaded = model.issuesByYear[2020] else { return XCTFail("Late failure replaced fresh issues") }
+    }
+
     func testOldPageCannotOverwriteRefreshedCatalog() async throws {
         let repository = RefreshStub()
         await repository.enablePaging()
@@ -208,6 +222,11 @@ private actor RefreshStub: CatalogRepository {
           {"id":"11111111-0000-0000-0000-000000000001","name":"Поезія","slug":"poeziia","parent_slug":null,"work_count":4,"children":[]}
         ]}
         """#)
+    }
+
+    func periodicalIssues(identifier: String, year: Int) async throws -> [PeriodicalIssue] {
+        guard case .topics = try await answer(default: .topics) else { throw APIError.transport }
+        return try Self.decode(#"[{"id":"99999999-0000-0000-0000-000000000001","year":2020}]"#)
     }
 
     func periodicals(search: String?, page: Int) async throws -> PaginatedResponse<PeriodicalSummary> {

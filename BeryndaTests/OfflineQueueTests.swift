@@ -156,6 +156,49 @@ final class OfflineQueueTests: XCTestCase {
         XCTAssertEqual(local?.page, 40)
     }
 
+    func testCreatedListSurvivesOfflineItemRetry() async throws {
+        let f = try await makeFixture()
+        let service = PartialListTransport()
+        let client = BeryndaAPIClient(baseURL: URL(string: "https://berynda.org/api/v1/")!,
+                                      transport: service, sleeper: { _ in })
+        let model = LibraryViewModel(repository: LiveLibraryRepository(client: client),
+                                     account: f.account, offline: f.offline)
+        let work = UUID()
+        let first = await model.addWork(work, toNewListTitled: "Books")
+        XCTAssertEqual(first, .queued)
+        let creates = await service.created
+        let attempted = await service.itemAttempts
+        let pending = await f.outbox.entries()
+        XCTAssertGreaterThan(attempted, 0)
+        XCTAssertEqual(creates.count, 1, "Retry must reuse the list already created")
+        XCTAssertEqual(pending.count, 1, "The item still needs delivery")
+        let listID = try XCTUnwrap(creates.first)
+        let itemKey = await service.itemKey
+        XCTAssertNotNil(itemKey)
+        XCTAssertEqual(pending.first?.mutation, .addWork(listID: listID, workID: work))
+        XCTAssertEqual(pending.first?.idempotencyKey, itemKey)
+    }
+
+    func testLostCreateResponsePreservesBothStepsAndOriginalKey() async throws {
+        let f = try await makeFixture()
+        let transport = LostResponseTransport()
+        let client = BeryndaAPIClient(baseURL: URL(string: "https://berynda.org/api/v1/")!,
+                                      transport: transport, sleeper: { _ in })
+        let model = LibraryViewModel(repository: LiveLibraryRepository(client: client),
+                                     account: f.account, offline: f.offline)
+        let work = UUID()
+        let result = await model.addWork(work, toNewListTitled: "Books")
+        XCTAssertEqual(result, .queued)
+        let pending = await f.outbox.entries()
+        let sent = await transport.key
+        XCTAssertEqual(pending.first?.idempotencyKey, sent)
+        guard case let .createListWithWork(title, id, key) = pending.first?.mutation
+        else { return XCTFail("Missing two-step retry") }
+        XCTAssertEqual(title, "Books")
+        XCTAssertEqual(id, work)
+        XCTAssertNotEqual(key, sent)
+    }
+
     func testCreateQueuesExactlyTheKeySentBeforeTimeout() async throws {
         let fixture = try await makeFixture()
         let transport = LostResponseTransport()
@@ -236,6 +279,30 @@ private actor PausedSender: MutationSending {
 private struct RejectingSender: MutationSending {
     func deliver(_ mutation: PendingMutation, idempotencyKey: String) async throws -> OutboxDelivery {
         throw APIError.forbidden(APIErrorContext())
+    }
+}
+
+private actor PartialListTransport: HTTPTransport {
+    private(set) var created: [UUID] = []
+    private(set) var itemAttempts = 0
+    private(set) var itemKey: String?
+    func data(for request: URLRequest, maximumBytes: Int) async throws -> (Data, HTTPURLResponse) {
+        let url = request.url!
+        if request.httpMethod == "POST" && url.lastPathComponent == "lists" {
+            let id = UUID()
+            created.append(id)
+            let json = """
+            {"id":"\(id)","title":"Books","citation_style":"apa","visibility":"private",
+             "is_pinned":false,"work_count":0,"items":[]}
+            """
+            return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil,
+                    headerFields: ["Content-Type":"application/json"])!)
+        }
+        if request.httpMethod == "POST" {
+            itemAttempts += 1
+            itemKey = request.value(forHTTPHeaderField: IdempotencyKey.headerName)
+        }
+        throw URLError(.notConnectedToInternet)
     }
 }
 

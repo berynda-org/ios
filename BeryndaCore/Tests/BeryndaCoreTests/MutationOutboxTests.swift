@@ -202,6 +202,45 @@ final class MutationOutboxTests: XCTestCase {
         XCTAssertEqual(requests.map(\.method), ["GET"])
     }
 
+    func testCompoundCreateReplaysWithOneKeyPerStep() async throws {
+        let list = UUID()
+        let work = UUID()
+        let transport = OutboxTransport([
+            (201, """
+            {"id":"\(list)","title":"Books","citation_style":"apa","visibility":"private",
+             "is_pinned":false,"work_count":0,"items":[]}
+            """),
+            (201, "{\"id\":\"\(UUID())\",\"work\":\"\(work)\"}")
+        ])
+        let client = BeryndaAPIClient(baseURL: URL(string: "https://berynda.org/api/v1/")!, transport: transport)
+        let queue = MutationOutbox(fileURL: nil)
+        await queue.enqueue(.createListWithWork(title: "Books", workID: work, itemKey: "item"),
+                            ownerID: owner, idempotencyKey: "create")
+        let report = await queue.flush(ownerID: owner, sender: LiveMutationSender(client: client))
+        XCTAssertEqual(report.delivered, 1)
+        let recorded = await transport.requests
+        XCTAssertEqual(recorded.map { $0.headers[IdempotencyKey.headerName] }, ["create", "item"])
+    }
+
+    func testResumeComparesServerTimeAndScopesPendingPositions() async throws {
+        let queue = MutationOutbox(fileURL: nil)
+        let date = Date(timeIntervalSince1970: 100)
+        let update = ReadingPositionUpdate(positionType: "page", positionValue: "3", progressPercent: nil, totalPages: nil)
+        await queue.enqueue(.readingPosition(fileID: fileID, update: update, clientUpdatedAt: date), ownerID: owner)
+        let newer = ReadingPosition(positionType: "page", positionValue: "5", progressPercent: nil, totalPages: nil,
+                                    lastReadAt: "1970-01-01T00:01:40.500Z")
+        let resolved = await queue.resumePosition(ownerID: owner, fileID: fileID, remote: newer)
+        XCTAssertEqual(resolved, newer)
+        let other = await queue.resumePosition(ownerID: UUID(), fileID: fileID, remote: nil)
+        XCTAssertNil(other)
+        await queue.retirePosition(ownerID: owner, fileID: fileID, through: date.addingTimeInterval(-1))
+        let pending = await queue.resumePosition(ownerID: owner, fileID: fileID, remote: nil)
+        XCTAssertEqual(pending?.positionValue, "3")
+        await queue.retirePosition(ownerID: owner, fileID: fileID, through: date)
+        let retired = await queue.entries()
+        XCTAssertTrue(retired.isEmpty)
+    }
+
     func testListMutationsCarryTheQueuedKey() async throws {
         let listID = UUID()
         let transport = OutboxTransport([(204, "")])

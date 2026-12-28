@@ -24,6 +24,9 @@ public struct LiveMutationSender: MutationSending {
             return .delivered
         case let .createList(title):
             _ = try await library.createList(title: title, idempotencyKey: idempotencyKey)
+        case let .createListWithWork(title, workID, itemKey):
+            let list = try await library.createList(title: title, idempotencyKey: idempotencyKey)
+            _ = try await library.addWork(workID, toList: list.id, idempotencyKey: itemKey)
         case let .renameList(id, title):
             _ = try await library.renameList(id: id, title: title, idempotencyKey: idempotencyKey)
         case let .deleteList(id):
