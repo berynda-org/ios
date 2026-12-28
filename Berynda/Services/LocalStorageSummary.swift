@@ -1,4 +1,5 @@
 import Foundation
+import BeryndaCore
 
 /// How many bytes the app keeps on this device, by category.
 ///
@@ -34,6 +35,7 @@ struct LocalStorageUsage: Equatable, Sendable {
 /// finds its file gone behind its back, and only the reader's temporary
 /// directory is swept — never the whole `tmp/`, which other components share.
 actor LocalStorageSummary {
+    private let outbox: MutationOutbox?
     private let readingPositions: LocalReadingPositionStore
     private let recentlyViewed: RecentlyViewedStore
     private let readerTemporaryDirectory: URL
@@ -48,9 +50,11 @@ actor LocalStorageSummary {
     init(
         readingPositions: LocalReadingPositionStore,
         recentlyViewed: RecentlyViewedStore,
+        outbox: MutationOutbox? = nil,
         readerTemporaryDirectory: URL = ProtectedTemporaryFile.directory,
         fileManager: FileManager = .default
     ) {
+        self.outbox = outbox
         self.readingPositions = readingPositions
         self.recentlyViewed = recentlyViewed
         self.readerTemporaryDirectory = readerTemporaryDirectory
@@ -70,6 +74,7 @@ actor LocalStorageSummary {
     /// zero.
     func clearCaches() async -> LocalStorageUsage {
         await readingPositions.clearAll()
+        await outbox?.clearPositions()
         await recentlyViewed.clear()
         removeContents(of: readerTemporaryDirectory)
         return measure()

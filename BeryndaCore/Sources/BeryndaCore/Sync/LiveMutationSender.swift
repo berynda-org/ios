@@ -18,6 +18,7 @@ public struct LiveMutationSender: MutationSending {
                 method: .put,
                 body: update.stamped(clientUpdatedAt)
             )
+            if response.recorded == false { return .historyDisabled }
             if response.applied == false, let stored = response.position {
                 return .superseded(SupersededPosition(fileID: fileID, position: stored))
             }
@@ -36,6 +37,10 @@ public struct LiveMutationSender: MutationSending {
                 // Already gone, which is what was asked for.
             }
         case let .addWork(listID, workID):
+            let target = try await library.bibliographyLists().first { $0.id == listID }
+            if target?.items.contains(where: { $0.work == workID && $0.file == nil }) == true {
+                return .delivered
+            }
             _ = try await library.addWork(workID, toList: listID, idempotencyKey: idempotencyKey)
         case let .removeItem(listID, itemID):
             do {

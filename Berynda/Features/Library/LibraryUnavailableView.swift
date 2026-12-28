@@ -12,6 +12,37 @@ struct LibraryView: View {
     }
 }
 
+private struct PausedEditsView: View {
+    @ObservedObject var sync: OfflineSync
+    let owner: UUID
+    let model: LibraryViewModel
+    @State private var confirmDiscard = false
+
+    var body: some View {
+        VStack {
+            if sync.pausedOwner == owner {
+                Text("Не вдалося синхронізувати деякі зміни.")
+                HStack {
+                    Button("Повторити") { resolve(true) }
+                    Button("Відкинути", role: .destructive) { confirmDiscard = true }
+                }
+                .confirmationDialog("Відкинути зміни, які не вдалося синхронізувати?",
+                                    isPresented: $confirmDiscard, titleVisibility: .visible) {
+                    Button("Відкинути", role: .destructive) { resolve(false) }
+                }
+            }
+        }
+        .task(id: owner) { await sync.refreshPaused() }
+    }
+
+    private func resolve(_ retry: Bool) {
+        Task {
+            await sync.resolvePaused(retry: retry)
+            await model.load()
+        }
+    }
+}
+
 private struct LibraryContent: View {
     @EnvironmentObject private var environment: AppEnvironment
     @ObservedObject var model: LibraryViewModel
@@ -50,6 +81,11 @@ private struct LibraryContent: View {
                 )
             case let .loaded(recent, lists, saved):
                 loadedContent(recent: recent, lists: lists, saved: saved)
+            }
+        }
+        .safeAreaInset(edge: .top) {
+            if account.state == .authenticated, let owner = account.profile?.id {
+                PausedEditsView(sync: environment.offline, owner: owner, model: model)
             }
         }
         .background(BeryndaColor.paper)
@@ -154,7 +190,7 @@ private struct LibraryContent: View {
                                     environment.presentReader(
                                         fileID: fileID,
                                         fallbackTitle: item.workTitle ?? list.title,
-                                        initialPage: charOffset == nil ? item.pageNumber : nil,
+                                        initialPage: item.resolvedPage,
                                         initialCharOffset: charOffset,
                                         initialLocator: item.positionType == "locator" ? item.positionValue.flatMap(ReadingLocator.linkValue) : nil
                                     )

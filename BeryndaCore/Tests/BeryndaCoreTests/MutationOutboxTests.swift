@@ -9,6 +9,80 @@ final class MutationOutboxTests: XCTestCase {
     private let owner = UUID(uuidString: "99999999-9999-9999-9999-999999999999")!
     private let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
+    func testAuditHistoryRefusalStopsQueuedPositionUploads() async throws {
+        let response = #"{"recorded":false,"position":null}"#
+        let transport = OutboxTransport([(200, response), (204, "")])
+        let client = BeryndaAPIClient(baseURL: URL(string: "https://berynda.org/api/v1/")!, transport: transport)
+        let queue = MutationOutbox(fileURL: nil)
+        for id in [UUID(), UUID()] {
+            let update = ReadingPositionUpdate(positionType: "page", positionValue: "3", progressPercent: 10, totalPages: 30)
+            await queue.enqueue(.readingPosition(fileID: id, update: update, clientUpdatedAt: Date()), ownerID: owner)
+        }
+        await queue.enqueue(.deleteList(id: UUID()), ownerID: owner)
+        let report = await queue.flush(ownerID: owner, sender: LiveMutationSender(client: client))
+        let requests = await transport.requests
+        XCTAssertTrue(report.historyDisabled)
+        XCTAssertEqual(requests.compactMap { $0.method }, ["PUT", "DELETE"])
+        XCTAssertEqual(report.delivered, 1)
+        XCTAssertEqual(report.remaining, 0)
+    }
+
+    func testAuditTransientFailuresDoNotSilentlyLoseList() async {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let queue = MutationOutbox(fileURL: path)
+        await queue.enqueue(.createList(title: "Draft"), ownerID: owner)
+        let sender = RecordingSender(failures: Array(repeating: APIError.transport, count: 50))
+        for _ in 0..<49 { _ = await queue.flush(ownerID: owner, sender: sender) }
+        let report = await queue.flush(ownerID: owner, sender: sender)
+        XCTAssertEqual(report.remaining, 1)
+        let reopened = MutationOutbox(fileURL: path)
+        let paused = await reopened.hasPausedEdits(ownerID: owner)
+        XCTAssertTrue(paused)
+        let pending = await queue.entries()
+        let stillPaused = await reopened.flush(ownerID: owner, sender: sender)
+        XCTAssertEqual(stillPaused.delivered, 0)
+        _ = await reopened.resolvePaused(ownerID: owner, retry: true)
+        let retried = await reopened.flush(ownerID: owner, sender: sender)
+        XCTAssertEqual(retried.deliveredKeys, Set(pending.map(\.idempotencyKey)))
+    }
+
+    func testDiscardPausedEditLeavesFollowingEdits() async {
+        let queue = MutationOutbox(fileURL: nil)
+        await queue.enqueue(.createList(title: "Draft"), ownerID: owner)
+        await queue.enqueue(.createList(title: "Keep"), ownerID: owner, idempotencyKey: "keep")
+        let sender = RecordingSender(failures: Array(repeating: APIError.transport, count: 50))
+        for _ in 0..<50 { _ = await queue.flush(ownerID: owner, sender: sender) }
+        _ = await queue.resolvePaused(ownerID: owner, retry: false)
+        let report = await queue.flush(ownerID: owner, sender: sender)
+        XCTAssertEqual(report.deliveredKeys, ["keep"])
+    }
+
+    func testAuditRepeatedOfflineAddReconcilesChosenList() async throws {
+        let list = UUID(), work = UUID()
+        let item = #"{"id":"\#(UUID())","work":"\#(work)"}"#
+        let existing = """
+        [{"id":"\(list)","title":"Books","citation_style":"apa","visibility":"private",
+          "is_pinned":false,"work_count":1,"items":[\(item)]}]
+        """
+        let transport = OutboxTransport([(200, existing)], postItem: item)
+        let client = BeryndaAPIClient(baseURL: URL(string: "https://berynda.org/api/v1/")!, transport: transport)
+        _ = try await LiveMutationSender(client: client).deliver(.addWork(listID: list, workID: work), idempotencyKey: "later")
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map(\.method), ["GET"])
+    }
+
+    func testAuditPagePositionWithoutOptionalPageNumberIsRecognized() throws {
+        let response = """
+        [{"id":"\(UUID())","title":"Books","citation_style":"apa","visibility":"private",
+          "is_pinned":false,"work_count":1,"items":[{"id":"\(UUID())","work":"\(UUID())",
+          "file":"\(fileID)","position_type":"page","position_value":"12"}]}]
+        """
+        let lists = try JSONDecoder().decode([BibliographyList].self, from: Data(response.utf8))
+        let request = QuickAddRequest(workID: nil, fileID: fileID, positionType: "page", positionValue: "12", pageNumber: 12)
+        XCTAssertTrue(request.isPresent(in: lists))
+    }
+
     func testUnwritableQueueNeverAcknowledgesAnEdit() async throws {
         let blocker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data().write(to: blocker)
@@ -308,7 +382,9 @@ private actor OutboxTransport: HTTPTransport {
     private var responses: [(Int, String)]
     private(set) var requests: [OutboxRequest] = []
 
-    init(_ responses: [(Int, String)]) {
+    let postItem: String?
+    init(_ responses: [(Int, String)], postItem: String? = nil) {
+        self.postItem = postItem
         self.responses = responses
     }
 
@@ -318,7 +394,7 @@ private actor OutboxTransport: HTTPTransport {
             headers: request.allHTTPHeaderFields ?? [:],
             body: request.httpBody
         ))
-        let (status, body) = responses.removeFirst()
+        let (status, body) = request.httpMethod == "POST" && postItem != nil ? (201, postItem!) : responses.removeFirst()
         let response = HTTPURLResponse(
             url: request.url!,
             statusCode: status,

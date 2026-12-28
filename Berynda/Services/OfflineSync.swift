@@ -12,6 +12,23 @@ final class OfflineSync: ObservableObject {
     /// Downloads in progress, 0…1.
     @Published private(set) var downloads: [UUID: Double] = [:]
     @Published var saveError: String?
+    @Published private(set) var pausedOwner: UUID?
+
+    func refreshPaused() async {
+        guard let owner = account.profile?.id else { pausedOwner = nil; return }
+        let paused = await outbox.hasPausedEdits(ownerID: owner)
+        if account.profile?.id == owner { pausedOwner = paused ? owner : nil }
+    }
+
+    func resolvePaused(retry: Bool) async {
+        guard !isSyncing, let owner = pausedOwner, account.profile?.id == owner else { return }
+        guard await outbox.resolvePaused(ownerID: owner, retry: retry) else {
+            saveError = CocoaError(.fileWriteUnknown).localizedDescription
+            return
+        }
+        await sync(ownerID: owner)
+        await refreshPaused()
+    }
 
     let outbox: MutationOutbox
     let library: OfflineLibrary
@@ -74,6 +91,11 @@ final class OfflineSync: ObservableObject {
             }
             let report = await outbox.flush(ownerID: ownerID, sender: sender)
             outcome = report
+            if report.historyDisabled, stillSignedIn() {
+                await localPositions.clearAll()
+                await account.loadProfile()
+            }
+            await refreshPaused()
             for superseded in report.superseded {
                 guard stillSignedIn(), account.profile?.readingHistoryEnabled != false else { break }
                 let position = superseded.position
@@ -106,6 +128,7 @@ final class OfflineSync: ObservableObject {
 
     /// Nothing queued may outlive the account that queued it.
     func forgetQueuedWrites() async {
+        pausedOwner = nil
         await outbox.clear()
     }
 

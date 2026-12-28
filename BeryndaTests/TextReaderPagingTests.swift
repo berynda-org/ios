@@ -150,6 +150,44 @@ final class TextReaderPagingTests: XCTestCase {
         XCTAssertNil(restored?.charOffset)
     }
 
+    func testAuditCacheClearCannotRestoreFromOutbox() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalReadingPositionStore(directory: directory)
+        let account = try await signedInAccount(store: store, directory: directory)
+        let owner = try XCTUnwrap(account.model.profile?.id)
+        let repo = TextPositionStub(body: String(repeating: "a", count: 100),
+            readingPosition: #"{"position_type":"char","position_value":"10","last_read_at":"2020-01-01T00:00:00Z"}"#)
+        let queue = MutationOutbox(fileURL: nil)
+        let offline = OfflineSync(outbox: queue, library: OfflineLibrary(directory: directory), sender: nil,
+            statusChecker: nil, source: repo, localPositions: store, account: account.model)
+        await store.save(page: 1, totalPages: nil, charOffset: 70, for: fileID)
+        await queue.enqueue(.readingPosition(fileID: fileID, update: ReadingPositionUpdate(
+            positionType: "char", positionValue: "70", progressPercent: 70, totalPages: nil),
+            clientUpdatedAt: Date()), ownerID: owner)
+        let storage = LocalStorageSummary(readingPositions: store,
+            recentlyViewed: RecentlyViewedStore(directory: directory),
+            outbox: queue, readerTemporaryDirectory: directory.appendingPathComponent("tmp"))
+        let usage = await storage.clearCaches()
+        XCTAssertEqual(usage.readingPositionsBytes, 0)
+        let model = ReaderViewModel(fileID: fileID, repository: repo, session: account.session,
+            account: account.model, localPositions: store, offline: offline)
+        await model.load()
+        XCTAssertEqual(model.textOffset, 10)
+    }
+
+    func testAuditSessionChangeCannotStrandPublicReaderInLoading() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalReadingPositionStore(directory: directory)
+        let account = try await signedInAccount(store: store, directory: directory)
+        let model = ReaderViewModel(fileID: fileID, repository: TextPositionStub(body: "Public book"),
+            session: account.session, account: account.model, localPositions: store)
+        await account.model.signOut()
+        await model.load()
+        if case .loading = model.phase { XCTFail("load finished but still spinning") }
+    }
+
     func testResumeHonorsUnsentPositionBeforeRemote() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }

@@ -13,6 +13,32 @@ final class OfflineQueueTests: XCTestCase {
     private static let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
 
+    func testCompactEPUBBookmarkFitsWithoutEscapedSlashes() async throws {
+        let f = try await makeFixture()
+        let library = LibraryViewModel(repository: UnreachableLibrary(), account: f.account, offline: f.offline)
+        let locator = ReadingLocator(href: String(repeating: "a/", count: 146) + "ch.xhtml",
+                                     progression: 0.312345678912, totalProgression: 0.512345678912)
+        let result = await library.quickAdd(fileID: Self.fileID, locator: locator)
+        XCTAssertEqual(result, .queued)
+        let entries = await f.outbox.entries()
+        guard case let .quickAdd(request) = entries.first?.mutation else { return XCTFail("Missing bookmark") }
+        let value = try XCTUnwrap(request.positionValue)
+        XCTAssertLessThanOrEqual(value.unicodeScalars.count, 500)
+        XCTAssertEqual(ReadingLocator.decode(from: value), locator)
+    }
+
+    func testAuditOversizeEPUBBookmarkIsNotQueuedAsSaved() async throws {
+        let f = try await makeFixture()
+        let library = LibraryViewModel(repository: UnreachableLibrary(), account: f.account, offline: f.offline)
+        let locator = ReadingLocator(href: String(repeating: "a/", count: 146) + "ch.xhtml",
+                                     progression: 0.312345678912, totalProgression: 0.512345678912,
+                                     cfi: String(repeating: "x", count: 200))
+        XCTAssertGreaterThan(try XCTUnwrap(locator.encoded()).unicodeScalars.count, 500)
+        let result = await library.quickAdd(fileID: Self.fileID, locator: locator)
+        if case .failed = result { return }
+        XCTFail("Over 500 scalars, got \(result)")
+    }
+
     func testOfflineBookmarkQueuesWithoutLibrarySnapshot() async throws {
         let f = try await makeFixture()
         let library = LibraryViewModel(repository: UnreachableLibrary(), account: f.account, offline: f.offline)

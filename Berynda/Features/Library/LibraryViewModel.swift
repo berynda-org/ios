@@ -210,14 +210,20 @@ final class LibraryViewModel: ObservableObject {
         guard !isMutating else { return .inProgress }
         isMutating = true
         defer { isMutating = false }
-        let position: (type: String, value: String)? = if let locator, let value = locator.encoded() {
-            (type: "locator", value: value)
+        let position: (type: String, value: String)?
+        if let locator {
+            guard locator.isRestorable, let value = locator.encoded(), value.unicodeScalars.count <= 500,
+                  (locator.href?.unicodeScalars.count ?? 0) <= 300,
+                  (locator.cfi?.unicodeScalars.count ?? 0) <= 300 else {
+                return .failed(L("Не вдалося зберегти місце закладки в EPUB."))
+            }
+            position = (type: "locator", value: value)
         } else if let charOffset {
-            (type: "char", value: String(charOffset))
+            position = (type: "char", value: String(charOffset))
         } else if let page {
-            (type: "page", value: String(page))
+            position = (type: "page", value: String(page))
         } else {
-            nil
+            position = nil
         }
         let key = IdempotencyKey.make()
         let owner = account.profile?.id

@@ -136,14 +136,18 @@ final class ReaderViewModel: ObservableObject {
                 )
             }
             info = readerInfo
-            let local = await localPositions.position(for: fileID)
+            var local = await localPositions.position(for: fileID)
             resumePosition = readerInfo.readingPosition
             if let offline, let owner = account.profile?.id, account.profile?.readingHistoryEnabled == true {
                 resumePosition = await offline.outbox.resumePosition(
                     ownerID: owner, fileID: fileID, remote: readerInfo.readingPosition
                 )
             }
-            guard account.sessionID == openingSession else { throw CancellationError() }
+            if account.sessionID != openingSession {
+                // A public book can still open without either account's history.
+                local = nil
+                resumePosition = nil
+            }
             restoredLocator = resumePosition?.locator ?? local?.locator
             currentPage = restoredPage(from: readerInfo, local: local)
             try await loadContent(for: readerInfo, local: local)
@@ -744,16 +748,21 @@ extension ReaderViewModel {
                 totalPages: update.totalPages
             )
             guard account.sessionID == sessionID else { return true }
-            if recorded, let owner {
-                await offline?.outbox.retirePosition(ownerID: owner, fileID: fileID, through: reachedAt)
+            if let owner {
+                if recorded {
+                    await offline?.outbox.retirePosition(ownerID: owner, fileID: fileID, through: reachedAt)
+                } else {
+                    await offline?.outbox.clearPositions(ownerID: owner)
+                }
             }
-            return recorded
+            return account.sessionID != sessionID || recorded
         } catch is CancellationError {
             return true
         } catch {
             if let offline, MutationOutbox.isTransient(error),
                account.sessionID == sessionID, account.profile?.id == owner,
-               account.profile?.readingHistoryEnabled != false {
+               account.profile?.readingHistoryEnabled != false,
+               await localPositions.historyGeneration == historyGeneration, account.sessionID == sessionID {
                 await offline.enqueue(
                     .readingPosition(fileID: fileID, update: update, clientUpdatedAt: reachedAt),
                     ownerID: owner

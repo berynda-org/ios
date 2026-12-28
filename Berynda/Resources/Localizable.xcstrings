@@ -1,6 +1,50 @@
 {
   "sourceLanguage": "uk",
   "strings": {
+    "Відкинути зміни, які не вдалося синхронізувати?": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard unsynced changes that failed?"
+          }
+        }
+      }
+    },
+    "Відкинути": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard"
+          }
+        }
+      }
+    },
+    "Не вдалося синхронізувати деякі зміни.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some changes could not sync."
+          }
+        }
+      }
+    },
+    "Не вдалося зберегти місце закладки в EPUB.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to save this EPUB bookmark location."
+          }
+        }
+      }
+    },
     "%@, сторінка %lld": {
       "extractionState": "manual",
       "localizations": {

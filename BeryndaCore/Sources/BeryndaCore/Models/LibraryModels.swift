@@ -54,6 +54,12 @@ public struct BibliographyItem: Codable, Identifiable, Sendable, Equatable {
     public let positionType: String?
     public let positionValue: String?
     public let pageNumber: Int?
+    public var resolvedPage: Int? {
+        guard positionType == "page" || (positionType ?? "").isEmpty else { return nil }
+        if positionType == "page", let value = positionValue.flatMap(Int.init),
+           (1...1_000_000).contains(value) { return value }
+        return pageNumber.flatMap { (1...1_000_000).contains($0) ? $0 : nil }
+    }
     public let note: String
 
     enum CodingKeys: String, CodingKey {

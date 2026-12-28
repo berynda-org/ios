@@ -85,7 +85,7 @@ public struct ReadingLocator: Codable, Hashable, Sendable {
         if let totalProgression { payload["total_progression"] = totalProgression }
         if let cfi { payload["cfi"] = cfi }
         guard !payload.isEmpty,
-              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes])
         else { return nil }
         return String(data: data, encoding: .utf8)
     }

@@ -53,7 +53,7 @@ public struct QuickAddRequest: Codable, Sendable, Equatable {
             case "char":
                 return item.positionType == "char" && item.positionValue == positionValue
             default:
-                return pageNumber == nil || item.pageNumber == pageNumber
+                return pageNumber == nil || item.resolvedPage == pageNumber
             }
         }
     }
@@ -108,6 +108,7 @@ public struct SupersededPosition: Sendable, Equatable {
 
 public enum OutboxDelivery: Sendable, Equatable {
     case delivered
+    case historyDisabled
     case superseded(SupersededPosition)
 }
 
@@ -116,6 +117,7 @@ public protocol MutationSending: Sendable {
 }
 
 public struct OutboxFlushReport: Sendable, Equatable {
+    public var historyDisabled = false
     public var delivered = 0
     public internal(set) var deliveredKeys: Set<String> = []
     public internal(set) var refusals: [String: String] = [:]
@@ -221,10 +223,29 @@ public actor MutationOutbox {
     }
 
     /// The history preference does not apply to explicit list edits.
-    public func clearPositions(ownerID: UUID) {
+    public func clearPositions(ownerID: UUID? = nil) {
         loadIfNeeded()
-        queue.removeAll { $0.ownerID == ownerID && $0.mutation.positionFileID != nil }
+        queue.removeAll { (ownerID == nil || $0.ownerID == ownerID) && $0.mutation.positionFileID != nil }
         persist()
+    }
+
+    public func hasPausedEdits(ownerID: UUID) -> Bool {
+        loadIfNeeded()
+        return queue.contains { $0.ownerID == ownerID && $0.attempts >= Self.maximumAttempts }
+    }
+
+    public func resolvePaused(ownerID: UUID, retry: Bool) -> Bool {
+        loadIfNeeded()
+        let previous = queue
+        queue = queue.compactMap { entry in
+            guard entry.ownerID == ownerID, entry.attempts >= Self.maximumAttempts else { return entry }
+            guard retry else { return nil }
+            var resumed = entry
+            resumed.attempts = 0
+            return resumed
+        }
+        guard persist() else { queue = previous; return false }
+        return true
     }
 
     public func clear() {
@@ -253,11 +274,17 @@ public actor MutationOutbox {
             persist()
         }
 
-        while let entry = queue.first, entry.ownerID == ownerID {
+        while let entry = queue.first, entry.ownerID == ownerID, entry.attempts < Self.maximumAttempts {
             do {
                 let delivery = try await sender.deliver(entry.mutation, idempotencyKey: entry.idempotencyKey)
                 // Logout, opt-out or a newer edit may have removed this entry during delivery.
                 guard queue.contains(where: { $0.id == entry.id }) else { continue }
+                if delivery == .historyDisabled {
+                    report.historyDisabled = true
+                    report.superseded.removeAll()
+                    clearPositions(ownerID: ownerID)
+                    continue
+                }
                 remove(entry.id)
                 report.delivered += 1
                 report.deliveredKeys.insert(entry.idempotencyKey)
@@ -303,9 +330,6 @@ public actor MutationOutbox {
     private func bumpAttempts(_ id: UUID) {
         guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
         queue[index].attempts += 1
-        if queue[index].attempts >= Self.maximumAttempts {
-            queue.remove(at: index)
-        }
         persist()
     }
 

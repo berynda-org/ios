@@ -67,9 +67,11 @@ final class AppEnvironment: ObservableObject {
         self.localReadingPositions = localReadingPositions
         let recentlyViewed = RecentlyViewedStore()
         self.recentlyViewed = recentlyViewed
+        let outbox = MutationOutbox(fileURL: outboxURL)
         self.localStorage = LocalStorageSummary(
             readingPositions: localReadingPositions,
-            recentlyViewed: recentlyViewed
+            recentlyViewed: recentlyViewed,
+            outbox: outbox
         )
         let account = AccountViewModel(
             session: session,
@@ -80,7 +82,7 @@ final class AppEnvironment: ObservableObject {
         )
         self.account = account
         let offline = OfflineSync(
-            outbox: MutationOutbox(fileURL: outboxURL),
+            outbox: outbox,
             library: offlineLibrary,
             sender: mutationSender,
             statusChecker: offlineStatusChecker,
