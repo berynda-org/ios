@@ -21,6 +21,7 @@ final class OfflineSync: ObservableObject {
     private let localPositions: LocalReadingPositionStore
     private var downloadTasks: [UUID: Task<Void, Never>] = [:]
     private var isSyncing = false
+    private let account: AccountViewModel
 
     init(
         outbox: MutationOutbox,
@@ -28,7 +29,8 @@ final class OfflineSync: ObservableObject {
         sender: (any MutationSending)?,
         statusChecker: (any OfflineStatusChecking)?,
         source: any ReaderRepository,
-        localPositions: LocalReadingPositionStore
+        localPositions: LocalReadingPositionStore,
+        account: AccountViewModel
     ) {
         self.outbox = outbox
         self.library = library
@@ -36,6 +38,7 @@ final class OfflineSync: ObservableObject {
         self.statusChecker = statusChecker
         self.source = source
         self.localPositions = localPositions
+        self.account = account
     }
 
     // MARK: Outbox
@@ -51,23 +54,40 @@ final class OfflineSync: ObservableObject {
     }
 
     /// Run on connectivity, on returning to the foreground and after sign-in.
-    func sync(ownerID: UUID?) async {
-        guard !isSyncing else { return }
+    @discardableResult
+    func sync(ownerID: UUID?) async -> OutboxFlushReport? {
+        guard !isSyncing else { return nil }
         isSyncing = true
         defer { isSyncing = false }
 
+        var outcome: OutboxFlushReport?
         if let ownerID, let sender {
+            let session = account.sessionID
+            func stillSignedIn() -> Bool {
+                account.sessionID == session && account.state == .authenticated && account.profile?.id == ownerID
+            }
+            let generation = await localPositions.historyGeneration
+            guard stillSignedIn() else { return nil }
+            if account.profile?.readingHistoryEnabled == false {
+                await outbox.clearPositions(ownerID: ownerID)
+                guard stillSignedIn() else { return nil }
+            }
             let report = await outbox.flush(ownerID: ownerID, sender: sender)
+            outcome = report
             for superseded in report.superseded {
+                guard stillSignedIn(), account.profile?.readingHistoryEnabled != false else { break }
                 let position = superseded.position
                 if position.positionType == "page", let page = Int(position.positionValue) {
                     await localPositions.save(
                         page: page,
                         totalPages: position.totalPages,
-                        for: superseded.fileID
+                        for: superseded.fileID, ifGeneration: generation
                     )
                 } else if let locator = position.locator {
-                    await localPositions.save(page: 1, totalPages: nil, locator: locator, for: superseded.fileID)
+                    await localPositions.save(
+                        page: 1, totalPages: nil, locator: locator,
+                        for: superseded.fileID, ifGeneration: generation
+                    )
                 } else if position.positionType == "char", let offset = Int(position.positionValue) {
                     // A text book's page depends on the screen; the offset
                     // is the position.
@@ -75,12 +95,13 @@ final class OfflineSync: ObservableObject {
                         page: 1,
                         totalPages: nil,
                         charOffset: offset,
-                        for: superseded.fileID
+                        for: superseded.fileID, ifGeneration: generation
                     )
                 }
             }
         }
         await maintainShelf()
+        return outcome
     }
 
     /// Nothing queued may outlive the account that queued it.

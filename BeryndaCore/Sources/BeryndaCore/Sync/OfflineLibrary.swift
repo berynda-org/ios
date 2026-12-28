@@ -363,9 +363,30 @@ public actor OfflineLibrary {
     }
 
     /// Opening a copy restarts its keep-alive window.
-    public func noteOpened(fileID: UUID) {
+    public func noteOpened(fileID: UUID, liveRights: ReaderRights? = nil) {
         loadIfNeeded()
+        if liveRights?.canCopyText == false, saving.contains(fileID) {
+            invalidated.insert(fileID)
+        }
         guard var copy = usableCopy(fileID) else { return }
+        if let liveRights, readerInfo(fileID: fileID)?.rights != liveRights {
+            // Patch only the rights. Live reader metadata also contains private history.
+            let url = folder(for: fileID).appendingPathComponent("info.json")
+            do {
+                let old = try Data(contentsOf: url)
+                guard var info = try JSONSerialization.jsonObject(with: Self.publicInfo(old)) as? [String: Any]
+                else { throw CocoaError(.fileReadCorruptFile) }
+                info["rights"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(liveRights))
+                let updated = try JSONSerialization.data(withJSONObject: info)
+                let delta = Int64(updated.count - old.count)
+                guard totalBytes() + delta <= capacity else { throw OfflineSaveError.storageFull }
+                try ProtectedStorage.write(updated, to: url)
+                copy.byteCount += delta
+            } catch {
+                remove(fileID: fileID)
+                return
+            }
+        }
         copy.lastOpenedAt = now()
         update(copy)
     }
@@ -480,7 +501,7 @@ public struct OfflineAwareReaderRepository: ReaderRepository {
             // and rights. Saved pages and content are still used below.
             let info = try await live.info(fileID: fileID)
             if info.rights.canRead && info.rights.canSaveOffline {
-                await library.noteOpened(fileID: fileID)
+                await library.noteOpened(fileID: fileID, liveRights: info.rights)
             } else {
                 await library.remove(fileID: fileID)
             }

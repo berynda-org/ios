@@ -15,6 +15,7 @@ actor LocalReadingPositionStore {
     /// Where the positions live, so `LocalStorageSummary` can size the file
     /// without duplicating the name. `nil` when no support directory exists.
     nonisolated let fileURL: URL?
+    private(set) var historyGeneration = UUID()
     private let fileManager: FileManager
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -45,7 +46,16 @@ actor LocalReadingPositionStore {
         records()[fileID.uuidString.lowercased()]
     }
 
-    func save(page: Int, totalPages: Int?, charOffset: Int? = nil, locator: ReadingLocator? = nil, for fileID: UUID) {
+    func save(
+        page: Int,
+        totalPages: Int?,
+        charOffset: Int? = nil,
+        locator: ReadingLocator? = nil,
+        for fileID: UUID,
+        ifGeneration expected: UUID? = nil
+    ) {
+        // Check at the write itself so an intervening clear always wins.
+        if let expected, expected != historyGeneration { return }
         var values = records()
         values[fileID.uuidString.lowercased()] = LocalReadingPosition(
             page: max(page, 1),
@@ -68,6 +78,7 @@ actor LocalReadingPositionStore {
     }
 
     func clearAll() {
+        historyGeneration = UUID()
         guard let fileURL else { return }
         try? fileManager.removeItem(at: fileURL)
     }

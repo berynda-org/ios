@@ -85,7 +85,8 @@ final class AppEnvironment: ObservableObject {
             sender: mutationSender,
             statusChecker: offlineStatusChecker,
             source: readerRepository,
-            localPositions: localReadingPositions
+            localPositions: localReadingPositions,
+            account: account
         )
         self.offline = offline
         self.library = LibraryViewModel(

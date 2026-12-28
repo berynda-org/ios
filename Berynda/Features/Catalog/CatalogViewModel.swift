@@ -38,6 +38,7 @@ final class CatalogViewModel: ObservableObject {
     private var currentPage = 0
     private var hasNextPage = false
     private var loadGeneration = 0
+    private var refreshing = false
     private var facetsKey: FacetsKey?
 
     init(repository: any CatalogRepository, recentlyViewed: RecentlyViewedStore? = nil) {
@@ -75,6 +76,9 @@ final class CatalogViewModel: ObservableObject {
     private func load(keepingContent: Bool) async {
         loadGeneration += 1
         let generation = loadGeneration
+        // Kept rows can still trigger their pagination tasks while page one reloads.
+        refreshing = keepingContent
+        defer { if generation == loadGeneration { refreshing = false } }
         let requestedQuery = query.nilIfBlank
         let requestedFilters = filters
         isLoadingNextPage = false
@@ -121,6 +125,7 @@ final class CatalogViewModel: ObservableObject {
         guard case let .loaded(works, totalCount) = state,
               work.id == works.last?.id,
               hasNextPage,
+              !refreshing,
               !isLoadingNextPage
         else { return }
 

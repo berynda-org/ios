@@ -167,6 +167,24 @@ final class MutationOutboxTests: XCTestCase {
         XCTAssertEqual(body["client_updated_at"] as? String, ReadingPositionUpdate.timestamp(moment))
     }
 
+    func testSameEPUBAnchorFromAndroid() throws {
+        let response = """
+        [{"id":"\(UUID())","title":"List","citation_style":"apa",
+          "visibility":"private","is_pinned":false,"work_count":1,"items":[
+          {"id":"\(UUID())","work":"\(UUID())","file":"\(fileID)","position_type":"locator",
+           "position_value":"{\\"href\\":\\"ch.xhtml\\",\\"progression\\":0.4}"}
+        ]}]
+        """
+        let lists = try JSONDecoder().decode([BibliographyList].self, from: Data(response.utf8))
+        let locator = ReadingLocator(href: "ch.xhtml", progression: 0.4, totalProgression: 0.7)
+        let request = QuickAddRequest(workID: nil, fileID: fileID, positionType: "locator",
+                                      positionValue: locator.encoded(), pageNumber: nil)
+        XCTAssertTrue(request.isPresent(in: lists))
+        let different = ReadingLocator(href: "ch.xhtml", progression: 0.6, totalProgression: 0.7)
+        XCTAssertFalse(QuickAddRequest(workID: nil, fileID: fileID, positionType: "locator",
+                                       positionValue: different.encoded(), pageNumber: nil).isPresent(in: lists))
+    }
+
     func testQueuedBookmarkAlreadyPresentSkipsPost() async throws {
         let file = UUID()
         let response = """

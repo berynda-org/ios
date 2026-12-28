@@ -47,7 +47,9 @@ public struct QuickAddRequest: Codable, Sendable, Equatable {
             switch positionType {
             case "locator":
                 guard let target = positionValue.flatMap(ReadingLocator.linkValue) else { return false }
-                return item.positionType == "locator" && item.positionValue.flatMap(ReadingLocator.linkValue) == target
+                guard item.positionType == "locator",
+                      let stored = item.positionValue.flatMap(ReadingLocator.linkValue) else { return false }
+                return stored.matchesBookmark(target)
             case "char":
                 return item.positionType == "char" && item.positionValue == positionValue
             default:
@@ -114,6 +116,8 @@ public protocol MutationSending: Sendable {
 
 public struct OutboxFlushReport: Sendable, Equatable {
     public var delivered = 0
+    public internal(set) var deliveredKeys: Set<String> = []
+    public internal(set) var refusals: [String: String] = [:]
     public var dropped = 0
     public var remaining = 0
     public var superseded: [SupersededPosition] = []
@@ -226,17 +230,22 @@ public actor MutationOutbox {
         while let entry = queue.first, entry.ownerID == ownerID {
             do {
                 let delivery = try await sender.deliver(entry.mutation, idempotencyKey: entry.idempotencyKey)
+                // Logout, opt-out or a newer edit may have removed this entry during delivery.
+                guard queue.contains(where: { $0.id == entry.id }) else { continue }
                 remove(entry.id)
                 report.delivered += 1
+                report.deliveredKeys.insert(entry.idempotencyKey)
                 if case let .superseded(position) = delivery {
                     report.superseded.append(position)
                 }
             } catch {
+                guard queue.contains(where: { $0.id == entry.id }) else { continue }
                 if Self.isTransient(error) {
                     bumpAttempts(entry.id)
                     break
                 }
                 remove(entry.id)
+                report.refusals[entry.idempotencyKey] = error.localizedDescription
                 report.dropped += 1
             }
         }

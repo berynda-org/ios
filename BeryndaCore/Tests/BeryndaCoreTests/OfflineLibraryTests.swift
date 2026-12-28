@@ -5,7 +5,22 @@ import XCTest
 final class OfflineLibraryTests: XCTestCase {
     private let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
-
+    func testCopyPolicyOnNextOfflineOpen() async throws {
+        let saved = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":30}"#)
+        let directory = temporaryDirectory()
+        let library = OfflineLibrary(directory: directory)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: saved))
+        let encoded = try JSONEncoder().encode(saved)
+        let updated = String(decoding: encoded, as: UTF8.self)
+            .replacingOccurrences(of: #""can_copy_text":true"#, with: #""can_copy_text":false"#)
+        let limited = try JSONDecoder().decode(ReaderInfo.self, from: Data(updated.utf8))
+        let online = OfflineAwareReaderRepository(live: OfflineSourceStub(info: limited), library: library)
+        let fresh = try await online.info(fileID: fileID)
+        XCTAssertFalse(fresh.rights.canCopyText)
+        let offline = OfflineAwareReaderRepository(live: OfflineSourceStub(info: nil), library: OfflineLibrary(directory: directory))
+        let fallback = try await offline.info(fileID: fileID)
+        XCTAssertFalse(fallback.rights.canCopyText)
+    }
 
     func testConcurrentDownloadsShareCapacity() async throws {
         let info = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":30}"#)

@@ -51,7 +51,14 @@ final class LibraryViewModel: ObservableObject {
         account.$sessionID.dropFirst().sink { [weak self] _ in
             self?.state = .signedOut
         }.store(in: &subscriptions)
+        account.$profile.sink { [weak self] profile in
+            guard profile?.readingHistoryEnabled == false,
+                  case let .loaded(_, lists, collections) = self?.state else { return }
+            self?.state = .loaded(continueReading: Self.hiddenHistory, lists: lists, savedCollections: collections)
+        }.store(in: &subscriptions)
     }
+
+    private static let hiddenHistory = ContinueReadingResponse(recentlyRead: [], historyEnabled: false)
 
     /// A change that failed only for want of a connection is queued for the
     /// signed-in account instead of lost; anything else is a real failure.
@@ -98,7 +105,7 @@ final class LibraryViewModel: ObservableObject {
             let values = try await (recent, lists, saved)
             guard session == account.sessionID, account.state == .authenticated else { return nil }
             state = .loaded(
-                continueReading: values.0,
+                continueReading: account.profile?.readingHistoryEnabled == false ? Self.hiddenHistory : values.0,
                 lists: values.1,
                 savedCollections: values.2
             )
@@ -357,8 +364,17 @@ final class LibraryViewModel: ObservableObject {
             guard await offline.enqueue(.renameList(id: id, title: clean), ownerID: owner, key: key) else {
                 return .failed(CocoaError(.fileWriteUnknown).localizedDescription)
             }
-            if session == account.sessionID { await offline.sync(ownerID: owner) }
-            return .queued
+            guard session == account.sessionID else { return .signInRequired }
+            let report = await offline.sync(ownerID: owner)
+            guard session == account.sessionID else { return .signInRequired }
+            if report?.deliveredKeys.contains(key) == true {
+                await reload()
+                return .saved
+            }
+            let pending = await offline.outbox.entries()
+            guard session == account.sessionID else { return .signInRequired }
+            if pending.contains(where: { $0.ownerID == owner && $0.idempotencyKey == key }) { return .queued }
+            return .failed(report?.refusals[key] ?? APIError.invalidResponse.localizedDescription)
         }
         guard session == account.sessionID else { return .signInRequired }
         do {

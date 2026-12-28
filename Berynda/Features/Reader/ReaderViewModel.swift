@@ -718,6 +718,8 @@ extension ReaderViewModel {
     /// with the time it was reached, so a newer position saved elsewhere in
     /// the meantime still wins when the queue is flushed.
     fileprivate func sendPosition(_ update: ReadingPositionUpdate) async -> Bool {
+        let sessionID = account.sessionID
+        let owner = account.profile?.id
         do {
             return try await repository.savePosition(
                 fileID: fileID,
@@ -729,10 +731,12 @@ extension ReaderViewModel {
         } catch is CancellationError {
             return true
         } catch {
-            if let offline, MutationOutbox.isTransient(error) {
+            if let offline, MutationOutbox.isTransient(error),
+               account.sessionID == sessionID, account.profile?.id == owner,
+               account.profile?.readingHistoryEnabled != false {
                 await offline.enqueue(
                     .readingPosition(fileID: fileID, update: update, clientUpdatedAt: Date()),
-                    ownerID: account.profile?.id
+                    ownerID: owner
                 )
             }
             return true

@@ -63,6 +63,74 @@ final class OfflineQueueTests: XCTestCase {
         XCTAssertTrue(entries.isEmpty)
     }
 
+    func testSignOutDuringFlushDoesNotRestorePosition() async throws {
+        try await finishPositionAfterPrivacyChange(signOut: true)
+    }
+
+    func testHistoryOptOutDuringFlushDoesNotRestorePosition() async throws {
+        try await finishPositionAfterPrivacyChange(signOut: false)
+    }
+
+    private func finishPositionAfterPrivacyChange(signOut: Bool) async throws {
+        let sender = PausedSender()
+        let f = try await makeFixture(sender: sender)
+        let owner = try XCTUnwrap(f.account.profile?.id)
+        let file = Self.fileID
+        await f.outbox.enqueue(.readingPosition(fileID: file,
+            update: ReadingPositionUpdate(positionType: "page", positionValue: "3", progressPercent: 1, totalPages: 212),
+            clientUpdatedAt: Date()), ownerID: owner)
+        let sending = Task { await f.offline.sync(ownerID: owner) }
+        for _ in 0..<200 {
+            if await sender.started { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        guard await sender.started else { return XCTFail("No pending position delivery") }
+        if signOut {
+            await f.account.signOut()
+            await f.offline.forgetQueuedWrites()
+        } else {
+            let changed = await f.account.updateProfile(ProfileUpdate(privacySettings: ["reading_history_enabled": false]))
+            XCTAssertTrue(changed)
+        }
+        await sender.resume()
+        _ = await sending.value
+        let restored = await f.positions.position(for: file)
+        XCTAssertNil(restored?.page)
+    }
+
+    func testDeliveredRenameReturnsSaved() async throws {
+        let f = try await makeFixture(sender: PausedSender())
+        let owner = try XCTUnwrap(f.account.profile?.id)
+        let id = UUID()
+        await f.outbox.enqueue(.renameList(id: id, title: "Older"), ownerID: owner)
+        let library = LibraryViewModel(repository: UITestRepository(), account: f.account, offline: f.offline)
+        let result = await library.renameList(id: id, title: "Newer")
+        XCTAssertEqual(result, .saved)
+        let remaining = await f.outbox.entries()
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testRejectedRenameIsNotReportedAsQueued() async throws {
+        let f = try await makeFixture(sender: RejectingSender())
+        let owner = try XCTUnwrap(f.account.profile?.id)
+        let id = UUID()
+        await f.outbox.enqueue(.renameList(id: id, title: "Older"), ownerID: owner)
+        let library = LibraryViewModel(repository: UnreachableLibrary(), account: f.account, offline: f.offline)
+        let result = await library.renameList(id: id, title: "Newer")
+        let remaining = await f.outbox.entries()
+        XCTAssertTrue(remaining.isEmpty)
+        guard case .failed = result else { return XCTFail("Rejected, empty queue, reported \(result)") }
+    }
+
+    func testStaleOwnerCannotFlushTheNewAccountsQueue() async throws {
+        let fixture = try await makeFixture(sender: PausedSender())
+        let owner = try XCTUnwrap(fixture.account.profile?.id)
+        await fixture.outbox.enqueue(.createList(title: "Books"), ownerID: owner)
+        await fixture.offline.sync(ownerID: UUID())
+        let pending = await fixture.outbox.entries()
+        XCTAssertEqual(pending.map(\.ownerID), [owner])
+    }
+
     func testSyncSendsTheQueueAndAdoptsANewerPosition() async throws {
         let stored = try JSONDecoder().decode(
             ReadingPosition.self,
@@ -145,9 +213,29 @@ final class OfflineQueueTests: XCTestCase {
             sender: sender,
             statusChecker: nil,
             source: UITestRepository(),
-            localPositions: positions
+            localPositions: positions,
+            account: account
         )
         return Fixture(account: account, positions: positions, outbox: outbox, offline: offline)
+    }
+}
+
+private actor PausedSender: MutationSending {
+    private var gate: CheckedContinuation<Void, Never>?
+    var started: Bool { gate != nil }
+    func resume() { gate?.resume() }
+    func deliver(_ mutation: PendingMutation, idempotencyKey: String) async throws -> OutboxDelivery {
+        guard case let .readingPosition(file, _, _) = mutation else { return .delivered }
+        await withCheckedContinuation { gate = $0 }
+        let stored = try JSONDecoder().decode(ReadingPosition.self,
+            from: Data(#"{"position_type":"page","position_value":"40","progress_percent":20,"total_pages":212}"#.utf8))
+        return .superseded(SupersededPosition(fileID: file, position: stored))
+    }
+}
+
+private struct RejectingSender: MutationSending {
+    func deliver(_ mutation: PendingMutation, idempotencyKey: String) async throws -> OutboxDelivery {
+        throw APIError.forbidden(APIErrorContext())
     }
 }
 

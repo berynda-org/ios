@@ -8,6 +8,43 @@ import XCTest
 /// stayed pinned under the reading switch.
 @MainActor
 final class CatalogRefreshTests: XCTestCase {
+    func testOldPageCannotOverwriteRefreshedCatalog() async throws {
+        let repository = RefreshStub()
+        await repository.enablePaging()
+        let model = CatalogViewModel(repository: repository)
+        await model.load()
+        guard case let .loaded(works, _) = model.state else { return XCTFail("No initial page") }
+        let last = try XCTUnwrap(works.last)
+        await repository.holdNextRequest()
+        let refresh = Task { await model.refresh() }
+        await repository.waitForHeldRequest()
+        let paging = Task { await model.loadNextPageIfNeeded(after: last) }
+        for _ in 0..<100 {
+            if await repository.pageTwoPending { break }
+            await Task.yield()
+        }
+        await repository.release(with: .works(["Fresh"]))
+        await refresh.value
+        XCTAssertEqual(workTitles(model), ["Fresh"])
+        await repository.releasePageTwo()
+        await paging.value
+        XCTAssertEqual(workTitles(model), ["Fresh"])
+        await model.retryNextPage()
+        XCTAssertEqual(workTitles(model), ["Fresh", "First"])
+    }
+
+    func testFailedRefreshStillAllowsPagination() async {
+        let repository = RefreshStub()
+        await repository.enablePaging()
+        await repository.releasePageTwo()
+        let model = CatalogViewModel(repository: repository)
+        await model.load()
+        await repository.failNextRequest()
+        await model.refresh()
+        await model.retryNextPage()
+        XCTAssertEqual(workTitles(model)?.count, 2)
+    }
+
     func testCatalogRefreshKeepsTheListOnScreenWhileReloading() async throws {
         let repository = RefreshStub()
         let model = CatalogViewModel(repository: repository)
@@ -95,6 +132,15 @@ private actor RefreshStub: CatalogRepository {
         case topics
     }
 
+    private var paging = false
+    private var pageGate: CheckedContinuation<Void, Never>?
+    private var released = false
+    var pageTwoPending: Bool { pageGate != nil }
+    func enablePaging() { paging = true }
+    func releasePageTwo() {
+        released = true
+        pageGate?.resume()
+    }
     private var holdNext = false
     private var failNext = false
     private var held: CheckedContinuation<Answer, Never>?
@@ -136,11 +182,19 @@ private actor RefreshStub: CatalogRepository {
     }
 
     func works(search: String?, page: Int) async throws -> PaginatedResponse<WorkSummary> {
+        if paging && page == 2 && !released {
+            await withCheckedContinuation { pageGate = $0 }
+        }
         guard case let .works(titles) = try await answer(default: .works(["First"])) else {
             throw APIError.invalidResponse
         }
         let rows = titles.enumerated().map { index, title in
             #"{"id":"\#(UUID().uuidString)","slug":"w\#(index)","title":"\#(title)","editions_count":1}"#
+        }
+        if paging {
+            return try Self.decode(
+                #"{"count":2,"next":"https://berynda.org/api/v1/works/?page=2","previous":null,"results":[\#(rows.joined(separator: ","))]}"#
+            )
         }
         return try Self.decode(
             #"{"count":\#(rows.count),"next":null,"previous":null,"results":[\#(rows.joined(separator: ","))]}"#

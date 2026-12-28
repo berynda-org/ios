@@ -16,6 +16,44 @@ final class LibraryListEditingTests: XCTestCase {
     private let forestSongID = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
     private let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
+    func testDisableHistoryDuringLibraryReload() async throws {
+        let repository = ListEditingRepositoryStub(lists: [])
+        await repository.includeHistory()
+        let model = await makeLibraryModel(repository: repository)
+        await repository.holdNextListsFetch()
+        let loading = Task { await model.load() }
+        await repository.waitUntilListsFetchIsHeld()
+        let account = model.accountForObservation
+        let changed = await account.updateProfile(ProfileUpdate(privacySettings: ["reading_history_enabled": false]))
+        XCTAssertTrue(changed)
+        XCTAssertEqual(account.profile?.readingHistoryEnabled, false)
+        await repository.releaseHeldListsFetch()
+        await loading.value
+        if case let .loaded(history, _, _) = model.state {
+            XCTAssertEqual(history.recentlyRead.compactMap(\.workTitle), [])
+            XCTAssertFalse(history.historyEnabled)
+        }
+    }
+
+    func testPrivacyChangeHidesLoadedHistoryButKeepsLists() async throws {
+        let repository = ListEditingRepositoryStub(lists: [ListFixture(id: listID, title: "Books", items: [])])
+        await repository.includeHistory()
+        let model = await makeLibraryModel(repository: repository)
+        await model.load()
+        let account = model.accountForObservation
+        let changed = await account.updateProfile(ProfileUpdate(privacySettings: ["reading_history_enabled": false]))
+        XCTAssertTrue(changed)
+        guard case let .loaded(history, lists, _) = model.state else { return XCTFail("Lost saved lists") }
+        XCTAssertFalse(history.historyEnabled)
+        XCTAssertTrue(history.recentlyRead.isEmpty)
+        XCTAssertEqual(lists.map(\.title), ["Books"])
+        let enabled = await account.updateProfile(ProfileUpdate(privacySettings: ["reading_history_enabled": true]))
+        XCTAssertTrue(enabled)
+        await model.load()
+        guard case let .loaded(refreshed, _, _) = model.state else { return XCTFail("Missing refresh") }
+        XCTAssertEqual(refreshed.recentlyRead.count, 1)
+    }
+
     func testSignOutDropsPrivateListTitlesImmediately() async throws {
         let repository = ListEditingRepositoryStub(lists: [ListFixture(id: listID, title: "Private A", items: [])])
         let library = await makeLibraryModel(repository: repository)
@@ -395,8 +433,14 @@ private actor ListEditingRepositoryStub: LibraryRepository {
 
     // MARK: LibraryRepository
 
+    private var hasHistory = false
+    func includeHistory() { hasHistory = true }
     func continueReading(limit: Int) async throws -> ContinueReadingResponse {
-        ContinueReadingResponse(recentlyRead: [], historyEnabled: true)
+        let item = try JSONDecoder().decode(ContinueReadingItem.self, from: Data("""
+        {"file_id":"\(UUID())","work_title":"Private book","position_type":"page",
+         "position_value":"9","last_read_at":"2026-12-28T00:00:00Z"}
+        """.utf8))
+        return ContinueReadingResponse(recentlyRead: hasHistory ? [item] : [], historyEnabled: true)
     }
 
     func bibliographyLists() async throws -> [BibliographyList] {

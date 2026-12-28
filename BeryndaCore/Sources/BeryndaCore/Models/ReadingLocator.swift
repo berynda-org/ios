@@ -46,6 +46,15 @@ public struct ReadingLocator: Codable, Hashable, Sendable {
         href != nil || totalProgression != nil
     }
 
+    /// Android supplies chapter progress without the book-wide estimate.
+    func matchesBookmark(_ other: ReadingLocator) -> Bool {
+        guard cfi == other.cfi else { return false }
+        if let href, let progression, other.href == href, other.progression != nil {
+            return progression == other.progression
+        }
+        return self == other
+    }
+
     public static func linkValue(_ raw: String) -> ReadingLocator? {
         guard raw.utf8.count <= 2048 else { return nil }
         if raw.hasPrefix("e1:") {
