@@ -18,6 +18,7 @@ final class PeriodicalListViewModel: ObservableObject {
     private let repository: any CatalogRepository
     private var generation = 0
     private var currentPage = 0
+    private var replacingRows = false
     private var hasNextPage = false
     private var searchTask: Task<Void, Never>?
 
@@ -44,6 +45,8 @@ final class PeriodicalListViewModel: ObservableObject {
         generation += 1
         let requestGeneration = generation
         let term = searchTerm
+        replacingRows = true
+        defer { if requestGeneration == generation { replacingRows = false } }
         if !keepingContent { state = .loading }
         isLoadingNextPage = false
         do {
@@ -66,6 +69,7 @@ final class PeriodicalListViewModel: ObservableObject {
         guard case .loaded = state,
               periodical.id == periodicals.last?.id,
               hasNextPage,
+              !replacingRows,
               !isLoadingNextPage
         else { return }
         let requestGeneration = generation
@@ -84,6 +88,7 @@ final class PeriodicalListViewModel: ObservableObject {
 
     func searchChanged() {
         searchTask?.cancel()
+        replacingRows = true
         generation += 1
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
@@ -113,6 +118,7 @@ final class PeriodicalViewModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var expandedYears: Set<Int> = []
+    private var yearsGeneration = 0
     private var issueRequests: [Int: UUID] = [:]
     @Published private(set) var issuesByYear: [Int: IssuesState] = [:]
     let identifier: String
@@ -136,19 +142,28 @@ final class PeriodicalViewModel: ObservableObject {
     func load() async {
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        yearsGeneration += 1
+        let generation = yearsGeneration
+        defer { if generation == yearsGeneration { isLoading = false } }
         let needsRecord = periodical == nil
         async let record = fetchRecord(needed: needsRecord)
         do {
             let loadedYears = try await repository.periodicalYears(identifier: identifier)
-            if let fetched = await record { periodical = fetched }
+            let fetched = await record
+            guard generation == yearsGeneration, !Task.isCancelled else { return }
+            if let fetched { periodical = fetched }
             years = loadedYears
+            let available = Set(loadedYears.map(\.year))
+            expandedYears.formIntersection(available)
+            issueRequests = issueRequests.filter { available.contains($0.key) }
+            issuesByYear = issuesByYear.filter { available.contains($0.key) }
             // A single year needs no extra tap.
             if loadedYears.count == 1, let only = loadedYears.first, expandedYears.isEmpty {
                 await toggle(only.year)
             }
         } catch is CancellationError {
         } catch {
+            guard generation == yearsGeneration, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -190,69 +205,26 @@ final class PeriodicalViewModel: ObservableObject {
 
 /// An issue page: the works in it, under the reader's readable switch.
 @MainActor
-final class PeriodicalIssueViewModel: ObservableObject {
-    @Published private(set) var works: [PeriodicalIssueWork] = []
-    @Published private(set) var totalCount = 0
-    @Published private(set) var isLoading = false
-    @Published private(set) var isLoadingNextPage = false
-    @Published private(set) var errorMessage: String?
-    @Published private(set) var nextPageError: String?
-    @Published var readableOnly: Bool
+final class PeriodicalIssueViewModel: PagedWorksModel<PeriodicalIssueWork> {
     let issueID: UUID
     private let repository: any CatalogRepository
-    private var generation = 0
-    private var currentPage = 0
-    private var hasNextPage = false
 
     init(issueID: UUID, readableOnly: Bool = false, repository: any CatalogRepository) {
         self.issueID = issueID
-        self.readableOnly = readableOnly
         self.repository = repository
+        super.init(readableOnly: readableOnly)
     }
 
     func load() async {
-        generation += 1
-        let requestGeneration = generation
-        let filter = readableOnly
-        isLoading = true
-        isLoadingNextPage = false
-        errorMessage = nil
-        nextPageError = nil
-        defer { if generation == requestGeneration { isLoading = false } }
-        do {
-            let page = try await repository.works(issueID: issueID, page: 1, readableOnly: filter)
-            guard generation == requestGeneration, readableOnly == filter else { return }
-            works = page.results
-            totalCount = page.count
-            currentPage = 1
-            hasNextPage = page.next != nil && works.count < totalCount
-        } catch is CancellationError {
-        } catch {
-            guard generation == requestGeneration else { return }
-            errorMessage = error.localizedDescription
-        }
+        await replace {
+            let page = try await repository.works(issueID: issueID, page: 1, readableOnly: readableOnly)
+            return ((), page)
+        } applyHeader: { _ in }
     }
 
     func loadNextPage(after work: PeriodicalIssueWork) async {
-        guard work.id == works.last?.id, hasNextPage, !isLoading, !isLoadingNextPage else { return }
-        let requestGeneration = generation
-        let pageNumber = currentPage + 1
-        let filter = readableOnly
-        isLoadingNextPage = true
-        nextPageError = nil
-        defer { if generation == requestGeneration { isLoadingNextPage = false } }
-        do {
-            let page = try await repository.works(issueID: issueID, page: pageNumber, readableOnly: filter)
-            guard generation == requestGeneration, readableOnly == filter else { return }
-            let existing = Set(works.map(\.id))
-            works.append(contentsOf: page.results.filter { !existing.contains($0.id) })
-            currentPage = pageNumber
-            totalCount = page.count
-            hasNextPage = page.next != nil && !page.results.isEmpty && works.count < totalCount
-        } catch is CancellationError {
-        } catch {
-            guard generation == requestGeneration else { return }
-            nextPageError = error.localizedDescription
+        await append(after: work) { number in
+            try await repository.works(issueID: issueID, page: number, readableOnly: readableOnly)
         }
     }
 

@@ -49,8 +49,9 @@ public struct ReadingLocator: Codable, Hashable, Sendable {
     /// Android supplies chapter progress without the book-wide estimate.
     func matchesBookmark(_ other: ReadingLocator) -> Bool {
         guard cfi == other.cfi else { return false }
-        if let href, let progression, other.href == href, other.progression != nil {
-            return progression == other.progression
+        if let href, let progression, other.href == href, let otherProgression = other.progression {
+            // Legacy Android e1 links rounded chapter progress to six decimal places.
+            return abs(progression - otherProgression) <= 0.0000005
         }
         return self == other
     }
@@ -61,11 +62,15 @@ public struct ReadingLocator: Codable, Hashable, Sendable {
             let parts = raw.split(separator: ":", maxSplits: 2)
             guard parts.count == 3, let fraction = Double(parts[1]), (0...1).contains(fraction),
                   let href = String(parts[2]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding,
-                  !href.isEmpty, href.count <= 300 else { return nil }
+                  !href.isEmpty, !href.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  href.unicodeScalars.count <= 300 else { return nil }
             return ReadingLocator(href: href, progression: fraction)
         }
         guard let value = decode(from: raw), value.isRestorable else { return nil }
-        if let href = value.href, href.isEmpty || href.count > 300 { return nil }
+        if let href = value.href,
+           href.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || href.unicodeScalars.count > 300 {
+            return nil
+        }
         for fraction in [value.progression, value.totalProgression].compactMap({ $0 }) {
             guard (0...1).contains(fraction) else { return nil }
         }

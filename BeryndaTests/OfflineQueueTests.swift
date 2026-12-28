@@ -13,7 +13,44 @@ final class OfflineQueueTests: XCTestCase {
     private static let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
 
-    func testSixthAuditRefusedListDoesNotLookSuccessfullySynced() async throws {
+    func testRejectedRenameSurvivesRestartAndCanBeCorrected() async {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("queue.json")
+        let queue = MutationOutbox(fileURL: url)
+        let owner = UUID()
+        let list = UUID()
+        await queue.enqueue(.renameList(id: list, title: "First"), ownerID: owner)
+        _ = await queue.flush(ownerID: owner, sender: RejectingSender())
+
+        let reopened = MutationOutbox(fileURL: url)
+        let titles = await reopened.rejectedListTitles(ownerID: owner)
+        XCTAssertEqual(titles, ["First"])
+        await reopened.enqueue(.renameList(id: list, title: "Second"), ownerID: owner)
+        let remaining = await reopened.entries()
+        XCTAssertEqual(remaining.map(\.mutation), [.renameList(id: list, title: "Second")])
+        let paused = await reopened.hasPausedEdits(ownerID: owner)
+        XCTAssertFalse(paused)
+    }
+
+    func testRejectedRenameIsVisibleAfterSync() async throws {
+        let f = try await makeFixture(sender: RejectingSender())
+        let owner = try XCTUnwrap(f.account.profile?.id)
+        await f.outbox.enqueue(.renameList(id: UUID(), title: "Corrected"), ownerID: owner)
+        let report = await f.offline.sync(ownerID: owner)
+        XCTAssertEqual(report?.dropped, 1)
+        let entries = await f.outbox.entries()
+        XCTAssertTrue(entries.contains { $0.refused == true })
+        XCTAssertEqual(f.offline.pausedOwner, owner)
+        XCTAssertEqual(f.offline.rejectedLists, ["Corrected"])
+        let second = await f.offline.sync(ownerID: owner)
+        XCTAssertEqual(second?.dropped, 0)
+        await f.offline.resolvePaused(retry: false)
+        XCTAssertNil(f.offline.pausedOwner)
+        XCTAssertTrue(f.offline.rejectedLists.isEmpty)
+    }
+
+    func testRefusedListDoesNotLookSuccessfullySynced() async throws {
         let f = try await makeFixture(sender: RejectingSender())
         let owner = try XCTUnwrap(f.account.profile?.id)
         await f.outbox.enqueue(.createList(title: "Draft"), ownerID: owner)
@@ -44,7 +81,7 @@ final class OfflineQueueTests: XCTestCase {
         XCTAssertEqual(ReadingLocator.decode(from: value), locator)
     }
 
-    func testAuditOversizeEPUBBookmarkIsNotQueuedAsSaved() async throws {
+    func testOversizeEPUBBookmarkIsNotQueuedAsSaved() async throws {
         let f = try await makeFixture()
         let library = LibraryViewModel(repository: UnreachableLibrary(), account: f.account, offline: f.offline)
         let locator = ReadingLocator(href: String(repeating: "a/", count: 146) + "ch.xhtml",
@@ -123,11 +160,7 @@ final class OfflineQueueTests: XCTestCase {
             update: ReadingPositionUpdate(positionType: "page", positionValue: "3", progressPercent: 1, totalPages: 212),
             clientUpdatedAt: Date()), ownerID: owner)
         let sending = Task { await f.offline.sync(ownerID: owner) }
-        for _ in 0..<200 {
-            if await sender.started { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        guard await sender.started else { return XCTFail("No pending position delivery") }
+        try await sender.gate.waitForStart()
         if signOut {
             await f.account.signOut()
             await f.offline.forgetQueuedWrites()
@@ -163,6 +196,40 @@ final class OfflineQueueTests: XCTestCase {
         let remaining = await f.outbox.entries()
         XCTAssertTrue(remaining.isEmpty)
         guard case .failed = result else { return XCTFail("Rejected, empty queue, reported \(result)") }
+    }
+
+    func testDisabledHistoryPurgesPositionsWithoutAMutationSender() async throws {
+        let fixture = try await makeFixture()
+        let owner = try XCTUnwrap(fixture.account.profile?.id)
+        let updated = await fixture.account.updateProfile(ProfileUpdate(privacySettings: ["reading_history_enabled": false]))
+        XCTAssertTrue(updated)
+        await fixture.positions.save(page: 4, totalPages: 12, for: Self.fileID)
+        await fixture.outbox.enqueue(.readingPosition(fileID: Self.fileID,
+            update: ReadingPositionUpdate(positionType: "page", positionValue: "4", progressPercent: nil, totalPages: 12),
+            clientUpdatedAt: Date()), ownerID: owner)
+        await fixture.outbox.enqueue(.createList(title: "Keep"), ownerID: owner)
+        await fixture.offline.sync(ownerID: owner)
+        let history = await fixture.positions.position(for: Self.fileID)
+        let pending = await fixture.outbox.entries()
+        XCTAssertNil(history)
+        XCTAssertEqual(pending.map(\.mutation), [.createList(title: "Keep")])
+    }
+
+    func testLateCreateFailureCannotQueueIntoNewSessionForSameOwner() async throws {
+        let fixture = try await makeFixture()
+        let account = fixture.account
+        let transport = ReauthenticationTransport {
+            await account.signOut()
+            _ = await account.signIn(email: "reader@example.org", password: "password123")
+        }
+        let client = BeryndaAPIClient(baseURL: URL(string: "https://berynda.org/api/v1/")!,
+                                      transport: transport, sleeper: { _ in })
+        let model = LibraryViewModel(repository: LiveLibraryRepository(client: client),
+                                     account: account, offline: fixture.offline)
+        let result = await model.createList(title: "Old session")
+        let pending = await fixture.outbox.entries()
+        XCTAssertEqual(result, .signInRequired)
+        XCTAssertTrue(pending.isEmpty)
     }
 
     func testStaleOwnerCannotFlushTheNewAccountsQueue() async throws {
@@ -307,12 +374,11 @@ final class OfflineQueueTests: XCTestCase {
 }
 
 private actor PausedSender: MutationSending {
-    private var gate: CheckedContinuation<Void, Never>?
-    var started: Bool { gate != nil }
-    func resume() { gate?.resume() }
+    let gate = RequestGate()
+    func resume() { gate.release() }
     func deliver(_ mutation: PendingMutation, idempotencyKey: String) async throws -> OutboxDelivery {
         guard case let .readingPosition(file, _, _) = mutation else { return .delivered }
-        await withCheckedContinuation { gate = $0 }
+        await gate.pauseFirst()
         let stored = try JSONDecoder().decode(ReadingPosition.self,
             from: Data(#"{"position_type":"page","position_value":"40","progress_percent":20,"total_pages":212}"#.utf8))
         return .superseded(SupersededPosition(fileID: file, position: stored))
@@ -322,6 +388,14 @@ private actor PausedSender: MutationSending {
 private struct RejectingSender: MutationSending {
     func deliver(_ mutation: PendingMutation, idempotencyKey: String) async throws -> OutboxDelivery {
         throw APIError.forbidden(APIErrorContext())
+    }
+}
+
+private struct ReauthenticationTransport: HTTPTransport {
+    let replaceSession: @MainActor @Sendable () async -> Void
+    func data(for request: URLRequest, maximumBytes: Int) async throws -> (Data, HTTPURLResponse) {
+        await replaceSession()
+        throw URLError(.timedOut)
     }
 }
 

@@ -36,7 +36,7 @@ private struct TopicListContent: View {
                 BeryndaErrorState(title: "Не вдалося завантажити теми", message: message) {
                     Task { await model.load() }
                 }
-            case .loaded where model.topics.isEmpty:
+            case .loaded where model.topics.isEmpty && !model.hasNextPage:
                 BeryndaEmptyState(
                     title: "Тем не знайдено",
                     message: model.isSearching ? "Спробуйте інший запит." : "Теми ще не додано.",
@@ -58,6 +58,10 @@ private struct TopicListContent: View {
                     }
                     if model.isLoadingNextPage {
                         ProgressView("Завантажуємо ще…").frame(maxWidth: .infinity)
+                    } else if model.hasNextPage {
+                        Button("Завантажити ще теми") {
+                            Task { await model.loadMore() }
+                        }
                     }
                 }
                 .listStyle(.plain)
@@ -242,19 +246,5 @@ private struct TopicRow: View {
             }
         }
         .padding(.vertical, 4)
-    }
-}
-
-/// Ukrainian count agreement: 1 твір, 2–4 твори, 5+ творів (11–14 always many).
-enum UkrainianPlural {
-    static func form(_ count: Int, one: String, few: String, many: String) -> String {
-        let lastTwo = abs(count) % 100
-        let last = abs(count) % 10
-        if (11...14).contains(lastTwo) { return many }
-        switch last {
-        case 1: return one
-        case 2...4: return few
-        default: return many
-        }
     }
 }

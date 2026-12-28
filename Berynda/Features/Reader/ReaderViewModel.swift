@@ -44,10 +44,13 @@ final class ReaderViewModel: ObservableObject {
     /// The page facing `currentPage` in spread mode; `nil` in single-page mode
     /// or when the spread would run past the end of the document.
     @Published private(set) var facingContent: Content?
-    private(set) var isSpreadEnabled = false
+    private var spread = ReaderSpreadState()
+    var isSpreadEnabled: Bool { spread.enabled }
 
     let fileID: UUID
     private let initialPage: Int?
+    /// A page turn is a retry target until its content is ready to display.
+    private var pendingPage: Int?
     private let initialCharOffset: Int?
     private let repository: any ReaderRepository
     private let session: SessionController
@@ -61,7 +64,7 @@ final class ReaderViewModel: ObservableObject {
     private var pageTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
     private var prefetchTasks: [Int: Task<Void, Never>] = [:]
-    private let pageCache = ReaderPageCache()
+    private var pageCache = ReaderPageCache()
     /// Protected temporary copy backing the export affordance, deleted when
     /// the reader closes.
     @Published private(set) var exportableDocument: URL?
@@ -127,9 +130,21 @@ final class ReaderViewModel: ObservableObject {
 
     func load() async {
         phase = .loading
+        pageTask?.cancel()
+        pageIsLoading = false
+        cancelPrefetches()
+        discardExportedDocument()
+        spread.invalidateNeighbour()
+        facingContent = nil
+        content = nil
+        info = nil
+        // A retry can change the delivery format. Old requests keep their own cache.
+        let cache = ReaderPageCache()
+        pageCache = cache
         do {
             if historyGeneration == nil { historyGeneration = await localPositions.historyGeneration }
             let readerInfo = try await repository.info(fileID: fileID)
+            guard cache === pageCache else { return }
             guard readerInfo.rights.canRead else {
                 throw ReaderFailure.restricted(
                     readerInfo.rights.restrictionReason ?? L("Це видання зараз недоступне для читання.")
@@ -137,24 +152,35 @@ final class ReaderViewModel: ObservableObject {
             }
             info = readerInfo
             var local = await localPositions.position(for: fileID)
-            resumePosition = readerInfo.readingPosition
+            guard cache === pageCache else { return }
+            var resume = readerInfo.readingPosition
             if let offline, let owner = account.profile?.id, account.profile?.readingHistoryEnabled == true {
-                resumePosition = await offline.outbox.resumePosition(
+                resume = await offline.outbox.resumePosition(
                     ownerID: owner, fileID: fileID, remote: readerInfo.readingPosition
                 )
             }
+            guard cache === pageCache else { return }
+            resumePosition = resume
             if account.sessionID != openingSession {
                 // A public book can still open without either account's history.
                 local = nil
                 resumePosition = nil
             }
             restoredLocator = resumePosition?.locator ?? local?.locator
-            currentPage = restoredPage(from: readerInfo, local: local)
-            try await loadContent(for: readerInfo, local: local)
+            let restored = restoredPage(from: readerInfo, local: local)
+            spread.restore(page: restored, total: supportsSpread ? readerInfo.totalPages : nil)
+            currentPage = restored
+            try await loadContent(for: readerInfo, local: local, cache: cache)
+            guard cache === pageCache else { return }
             phase = .loaded
+            if pendingPage != nil {
+                pendingPage = nil
+                schedulePositionSave()
+            }
         } catch is CancellationError {
             return
         } catch {
+            guard cache === pageCache else { return }
             phase = .failed(error.localizedDescription)
         }
     }
@@ -182,10 +208,14 @@ final class ReaderViewModel: ObservableObject {
         let upperBound = max(info.totalPages ?? page, 1)
         let bounded = min(max(page, 1), upperBound)
         guard bounded != currentPage else { return }
+        spread.turn(from: currentPage, facingVisible: facingContent != nil, to: bounded, total: info.totalPages)
+        facingContent = nil
         currentPage = bounded
-        schedulePositionSave()
-
-        guard info.isPagedDocument, info.resource != .fullPDF else { return }
+        guard info.isPagedDocument, info.resource != .fullPDF else {
+            schedulePositionSave()
+            return
+        }
+        pendingPage = bounded
         pageTask?.cancel()
         // `bounded`, not `page`: a request past the last page used to leave
         // `pageIsLoading` true forever, because the completion guard compares
@@ -205,17 +235,18 @@ final class ReaderViewModel: ObservableObject {
 
     /// Pages advance two at a time once a spread is on screen, so the reader
     /// does not see the same page again as the left half of the next spread.
-    var pageStep: Int { facingContent == nil ? 1 : 2 }
+    /// A final unpaired page still needs a two-page step back to its previous pair.
+    var pageStep: Int { spread.step(facingVisible: facingContent != nil) }
 
     /// Called by the view when the size class or orientation changes.
     func setSpreadEnabled(_ enabled: Bool) async {
-        guard enabled != isSpreadEnabled else { return }
-        isSpreadEnabled = enabled
-        guard let info else { return }
-        if enabled {
-            await loadFacingPage(for: currentPage, info: info)
-        } else {
+        spread.setEnabled(enabled)
+        guard enabled, let info else {
             facingContent = nil
+            return
+        }
+        if facingContent == nil {
+            await loadFacingPage(for: currentPage, info: info)
         }
     }
 
@@ -229,18 +260,24 @@ final class ReaderViewModel: ObservableObject {
             facingContent = nil
             return
         }
-        if let cached = await pageCache.content(for: facing) {
-            guard currentPage == page else { return }
+        let revision = spread.invalidateNeighbour()
+        let cache = pageCache
+        func stillCurrent() -> Bool {
+            !Task.isCancelled && revision == spread.revision && isSpreadEnabled && currentPage == page
+        }
+        let cached = await cache.content(for: facing)
+        guard stillCurrent() else { return }
+        if let cached {
             facingContent = Content(cached)
             return
         }
-        guard let fetched = try? await pageContent(info, page: facing) else {
-            facingContent = nil
-            return
+        let fetched = try? await pageContent(info, page: facing)
+        guard stillCurrent() else { return }
+        if let fetched {
+            await cache.store(fetched, for: facing)
+            guard stillCurrent() else { return }
         }
-        await pageCache.store(fetched, for: facing)
-        guard currentPage == page else { return }
-        facingContent = Content(fetched)
+        facingContent = fetched.map(Content.init)
     }
 
     /// Only a text derivative of a paginated source carries page offsets; a
@@ -358,7 +395,11 @@ final class ReaderViewModel: ObservableObject {
                 fileID: id,
                 pathExtension: pathExtension
             )
-            await MainActor.run { self?.exportableDocument = url }
+            guard !Task.isCancelled, let self else {
+                ProtectedTemporaryFile.remove(url)
+                return
+            }
+            self.exportableDocument = url
         }
     }
 
@@ -427,10 +468,11 @@ final class ReaderViewModel: ObservableObject {
         await persistPosition()
     }
 
-    private func loadContent(for info: ReaderInfo, local: LocalReadingPosition?) async throws {
+    private func loadContent(for info: ReaderInfo, local: LocalReadingPosition?, cache: ReaderPageCache) async throws {
         switch info.resource {
         case let .structuredText(isMarkdown):
             let response = try await repository.text(fileID: fileID)
+            guard cache === pageCache else { return }
             fullText = response.body
             hasTextBody = true
             textLength = response.body.utf16.count
@@ -461,18 +503,22 @@ final class ReaderViewModel: ObservableObject {
             }
             content = .text(visibleText, isMarkdown: isMarkdown)
         case .fullPDF, .pagePDF, .pageImage:
-            let fetched = try await pageContent(info, page: currentPage)
-            await pageCache.store(fetched, for: currentPage)
+            let page = currentPage
+            let fetched = try await pageContent(info, page: page)
+            await cache.store(fetched, for: page)
+            guard cache === pageCache, currentPage == page else { return }
             content = Content(fetched)
             prepareExportIfPermitted()
+            await loadFacingPage(for: page, info: info)
+            guard cache === pageCache, currentPage == page else { return }
             prefetchNeighbours(around: currentPage, info: info)
         case .epub:
             guard (info.fileSizeBytes ?? 0) <= 100 * 1_024 * 1_024 else {
                 throw APIError.responseTooLarge
             }
-            content = .epub(
-                EPUBPayload(data: try await repository.epubDocument(fileID: fileID))
-            )
+            let data = try await repository.epubDocument(fileID: fileID)
+            guard cache === pageCache else { return }
+            content = .epub(EPUBPayload(data: data))
             prepareExportIfPermitted()
         case .unsupported:
             throw ReaderFailure.unsupported
@@ -503,30 +549,34 @@ final class ReaderViewModel: ObservableObject {
     private func reloadPage(_ requestedPage: Int) async {
         guard let info else { return }
 
-        if let cached = await pageCache.content(for: requestedPage) {
-            guard !Task.isCancelled, currentPage == requestedPage else { return }
-            content = Content(cached)
+        let cache = pageCache
+        func stillCurrent() -> Bool {
+            !Task.isCancelled && cache === pageCache && currentPage == requestedPage
+        }
+        let cached = await cache.content(for: requestedPage)
+        guard stillCurrent() else { return }
+        do {
+            if let cached {
+                content = Content(cached)
+            } else {
+                pageIsLoading = true
+                defer { if stillCurrent() { pageIsLoading = false } }
+                let fetched = try await pageContent(info, page: requestedPage)
+                guard stillCurrent() else { return }
+                await cache.store(fetched, for: requestedPage)
+                guard stillCurrent() else { return }
+                content = Content(fetched)
+            }
+            pendingPage = nil
+            schedulePositionSave()
             pageIsLoading = false
             await loadFacingPage(for: requestedPage, info: info)
-            prefetchNeighbours(around: requestedPage, info: info)
-            return
-        }
-
-        pageIsLoading = true
-        defer {
-            if currentPage == requestedPage { pageIsLoading = false }
-        }
-        do {
-            let fetched = try await pageContent(info, page: requestedPage)
-            await pageCache.store(fetched, for: requestedPage)
-            guard !Task.isCancelled, currentPage == requestedPage else { return }
-            content = Content(fetched)
-            await loadFacingPage(for: requestedPage, info: info)
+            guard stillCurrent() else { return }
             prefetchNeighbours(around: requestedPage, info: info)
         } catch is CancellationError {
             return
         } catch {
-            guard currentPage == requestedPage else { return }
+            guard stillCurrent() else { return }
             phase = .failed(error.localizedDescription)
         }
     }
@@ -557,11 +607,12 @@ final class ReaderViewModel: ObservableObject {
     }
 
     private func prefetch(_ page: Int, info: ReaderInfo) async {
-        defer { prefetchTasks[page] = nil }
-        guard await pageCache.content(for: page) == nil else { return }
-        guard let fetched = try? await pageContent(info, page: page) else { return }
-        guard !Task.isCancelled else { return }
-        await pageCache.store(fetched, for: page)
+        defer { if !Task.isCancelled { prefetchTasks[page] = nil } }
+        let cache = pageCache
+        guard !Task.isCancelled, await cache.content(for: page) == nil,
+              !Task.isCancelled, let fetched = try? await pageContent(info, page: page),
+              !Task.isCancelled else { return }
+        await cache.store(fetched, for: page)
     }
 
     private func cancelPrefetches() {
@@ -574,15 +625,19 @@ final class ReaderViewModel: ObservableObject {
     /// screen is kept, so returning to the app does not blank the reader.
     func releaseCachedPages() async {
         cancelPrefetches()
-        facingContent = nil
+        // Both halves of a visible spread are on screen. Keep them through memory pressure.
         await pageCache.removeAll()
     }
 
     /// Re-fetches the current page if the reader came back to a view whose
     /// content was released while it was away.
     func recoverIfNeeded() async {
-        guard case .none = content, phase.isLoaded, info != nil else { return }
-        await reloadPage(currentPage)
+        guard phase.isLoaded, let info else { return }
+        if case .none = content {
+            await reloadPage(currentPage)
+        } else if isSpreadEnabled, facingContent == nil {
+            await loadFacingPage(for: currentPage, info: info)
+        }
     }
 
 #if DEBUG
@@ -601,8 +656,8 @@ final class ReaderViewModel: ObservableObject {
 #endif
 
     private func restoredPage(from info: ReaderInfo, local: LocalReadingPosition?) -> Int {
-        if let initialPage {
-            return min(max(initialPage, 1), max(info.totalPages ?? initialPage, 1))
+        if let requested = pendingPage ?? initialPage {
+            return min(max(requested, 1), max(info.totalPages ?? requested, 1))
         }
         let remotePage: Int?
         if resumePosition?.positionType == "page",
@@ -649,6 +704,7 @@ final class ReaderViewModel: ObservableObject {
             await localPositions.clearAll()
             return
         }
+        guard pendingPage == nil else { return }
         let page = currentPage
         let total = info.totalPages
         if hasTextBody {
@@ -674,7 +730,7 @@ final class ReaderViewModel: ObservableObject {
                   locator.isRestorable,
                   let value = locator.encoded()
             else { return }
-            let recordedLocator = await sendPosition(ReadingPositionUpdate(
+            await sendPosition(ReadingPositionUpdate(
                 positionType: "locator",
                 positionValue: value,
                 progressPercent: locator.totalProgression.map {
@@ -682,27 +738,17 @@ final class ReaderViewModel: ObservableObject {
                 },
                 totalPages: nil
             ))
-            if !recordedLocator {
-                serverDeclinedToRecord = true
-                await localPositions.clearAll()
-            }
             return
         }
         let progress = total.map { min(max(Int((Double(page) / Double(max($0, 1)) * 100).rounded()), 0), 100) }
         // A thrown error is a transient failure and says nothing about policy,
         // so only an explicit `recorded: false` counts as a refusal.
-        let recorded = await sendPosition(ReadingPositionUpdate(
+        await sendPosition(ReadingPositionUpdate(
             positionType: "page",
             positionValue: String(page),
             progressPercent: progress,
             totalPages: total
         ))
-        guard !recorded else { return }
-        // The server keeps no history for this reader, so neither do we: the
-        // local resume copy is dropped and nothing further is sent this
-        // session. Same treatment the locally-known disabled policy gets.
-        serverDeclinedToRecord = true
-        await localPositions.clearAll()
     }
 }
 
@@ -720,24 +766,26 @@ extension ReaderViewModel {
         )
         guard await session.state() == .authenticated, account.sessionID == openingSession else { return }
         let progress = TextPageMap(pageStarts: [0], textLength: textLength).progressPercent(at: offset)
-        let recorded = await sendPosition(ReadingPositionUpdate(
+        await sendPosition(ReadingPositionUpdate(
             positionType: "char",
             positionValue: String(offset),
             progressPercent: progress,
             totalPages: nil
         ))
-        guard !recorded else { return }
-        serverDeclinedToRecord = true
-        await localPositions.clearAll()
     }
 
-    /// Sends a position; `false` only for an explicit `recorded: false`.
+    /// Every format uses the same session and history checks for delivery and retry.
     /// One that could not be sent — offline, or a server hiccup — is queued
     /// with the time it was reached, so a newer position saved elsewhere in
     /// the meantime still wins when the queue is flushed.
-    fileprivate func sendPosition(_ update: ReadingPositionUpdate) async -> Bool {
-        let sessionID = account.sessionID
+    fileprivate func sendPosition(_ update: ReadingPositionUpdate) async {
         let owner = account.profile?.id
+        func stillCurrent() async -> Bool {
+            await localPositions.historyGeneration == historyGeneration &&
+                account.sessionID == openingSession && account.profile?.id == owner &&
+                account.profile?.readingHistoryEnabled != false && !serverDeclinedToRecord
+        }
+        guard await stillCurrent() else { return }
         let reachedAt = Date()
         do {
             let recorded = try await repository.savePosition(
@@ -747,28 +795,26 @@ extension ReaderViewModel {
                 progressPercent: update.progressPercent,
                 totalPages: update.totalPages
             )
-            guard account.sessionID == sessionID else { return true }
-            if let owner {
-                if recorded {
-                    await offline?.outbox.retirePosition(ownerID: owner, fileID: fileID, through: reachedAt)
-                } else {
-                    await offline?.outbox.clearPositions(ownerID: owner)
+            guard await stillCurrent() else { return }
+            if !recorded {
+                serverDeclinedToRecord = true
+                await localPositions.clearAll()
+                if let owner, let offline, account.sessionID == openingSession,
+                   !(await offline.outbox.clearPositions(ownerID: owner)) {
+                    offline.saveError = CocoaError(.fileWriteUnknown).localizedDescription
                 }
+            } else if let owner {
+                await offline?.outbox.retirePosition(ownerID: owner, fileID: fileID, through: reachedAt)
             }
-            return account.sessionID != sessionID || recorded
         } catch is CancellationError {
-            return true
+            return
         } catch {
-            if let offline, MutationOutbox.isTransient(error),
-               account.sessionID == sessionID, account.profile?.id == owner,
-               account.profile?.readingHistoryEnabled != false,
-               await localPositions.historyGeneration == historyGeneration, account.sessionID == sessionID {
+            if let offline, MutationOutbox.isTransient(error), await stillCurrent() {
                 await offline.enqueue(
                     .readingPosition(fileID: fileID, update: update, clientUpdatedAt: reachedAt),
                     ownerID: owner
                 )
             }
-            return true
         }
     }
 }

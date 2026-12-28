@@ -30,11 +30,7 @@ final class ReaderBookmarkAuthTests: XCTestCase {
             authentication: auth, accountRepository: profiles, libraryRepository: repository,
             feedbackRepository: UITestFeedbackRepository())
         let restoring = Task { await environment.account.restore() }
-        for _ in 0..<200 {
-            if await profiles.waiting { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        guard await profiles.waiting else { return XCTFail("No pending profile load") }
+        try await profiles.request.waitForStart()
         await environment.account.loadProfile()
         XCTAssertTrue(environment.account.isBusy)
         XCTAssertNil(environment.account.profile)
@@ -80,23 +76,13 @@ final class ReaderBookmarkAuthTests: XCTestCase {
         )
         await environment.offline.enqueue(.createList(title: "Books"), ownerID: owner.id)
         let restoring = Task { await environment.account.restore() }
-        for _ in 0..<200 {
-            if await profiles.waiting { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        guard await profiles.waiting else {
-            restoring.cancel()
-            return XCTFail("The profile request never started")
-        }
+        try await profiles.request.waitForStart()
         await environment.syncNow()
         let before = await sender.count
         XCTAssertEqual(before, 0)
         await profiles.resume()
         await restoring.value
-        for _ in 0..<200 {
-            if await sender.count > 0 { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        try await sender.delivery.waitForStart()
         let after = await sender.count
         XCTAssertEqual(after, 1)
     }
@@ -157,22 +143,22 @@ final class ReaderBookmarkAuthTests: XCTestCase {
 
 private actor DelayedProfile: AccountRepository {
     private let user: UserProfile
-    private var continuation: CheckedContinuation<Void, Never>?
+    let request = RequestGate()
     init(user: UserProfile) { self.user = user }
-    var waiting: Bool { continuation != nil }
     func profile() async throws -> UserProfile {
-        if waiting { return user }
-        await withCheckedContinuation { continuation = $0 }
+        await request.pauseFirst()
         return user
     }
-    func resume() { continuation?.resume(); continuation = nil }
+    func resume() { request.release() }
     func updateProfile(_ update: ProfileUpdate) async throws -> UserProfile { user }
 }
 
 private actor RecordingSender: MutationSending {
+    let delivery = RequestGate()
     private(set) var count = 0
     func deliver(_ mutation: PendingMutation, idempotencyKey: String) async throws -> OutboxDelivery {
         count += 1
+        delivery.signal()
         return .delivered
     }
 }

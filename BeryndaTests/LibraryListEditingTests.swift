@@ -16,6 +16,35 @@ final class LibraryListEditingTests: XCTestCase {
     private let forestSongID = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
     private let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
+    func testCollectionSaveCannotCrossLogin() async throws {
+        let repo = ListEditingRepositoryStub(lists: [])
+        let library = await makeLibraryModel(repository: repo)
+        let collection = try JSONDecoder().decode(PublicCollectionSummary.self, from: Data(
+            #"{"id":"11111111-0000-0000-0000-000000000001","slug":"paper","name":"Paper","is_featured":false,"work_count":0,"featured_works":[]}"#.utf8))
+        await repo.holdNextListsFetch()
+        let save = Task { await library.setCollectionSaved(collection, saved: true) }
+        await repo.waitUntilListsFetchIsHeld()
+        let account = library.accountForObservation
+        await account.signOut()
+        let ok = await account.signIn(email: "reader@example.org", password: "password123")
+        XCTAssertTrue(ok)
+        await library.load()
+        await repo.releaseHeldListsFetch()
+        let result = await save.value
+        let calls = await repo.collectionCalls
+        XCTAssertEqual(calls, 0)
+        XCTAssertEqual(result, .signInRequired)
+    }
+
+    func testCancelledLibraryCanLoadOnReturn() async {
+        let repo = ListEditingRepositoryStub(lists: [ListFixture(id: listID, title: "Books", items: [])])
+        let model = await makeLibraryModel(repository: repo)
+        await repo.cancelOnce()
+        await model.load()
+        await model.loadIfNeeded()
+        XCTAssertEqual(model.lists.map(\.title), ["Books"])
+    }
+
     func testDisableHistoryDuringLibraryReload() async throws {
         let repository = ListEditingRepositoryStub(lists: [])
         await repository.includeHistory()
@@ -404,6 +433,9 @@ private enum LibraryFixtures {
 /// every mutation the model sends it. One `bibliographyLists()` call can be
 /// held open on request, to park a mutation inside its snapshot fetch.
 private actor ListEditingRepositoryStub: LibraryRepository {
+    private var cancelNext = false
+    func cancelOnce() { cancelNext = true }
+
     enum StubError: Error {
         case unsupported
         case missingList
@@ -459,6 +491,7 @@ private actor ListEditingRepositoryStub: LibraryRepository {
     }
 
     func bibliographyLists() async throws -> [BibliographyList] {
+        if cancelNext { cancelNext = false; throw CancellationError() }
         let snapshot = lists
         if holdsNextListsFetch {
             holdsNextListsFetch = false
@@ -528,7 +561,8 @@ private actor ListEditingRepositoryStub: LibraryRepository {
 
     func savedCollections() async throws -> [PublicCollectionSummary] { [] }
 
+    private(set) var collectionCalls = 0
     func setCollectionSaved(slug: String, saved: Bool) async throws {
-        throw StubError.unsupported
+        collectionCalls += 1
     }
 }

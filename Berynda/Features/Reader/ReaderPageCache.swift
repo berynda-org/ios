@@ -1,5 +1,38 @@
 import Foundation
 
+/// Page turns and layout changes invalidate neighbour requests independently of the page cache.
+struct ReaderSpreadState {
+    private(set) var enabled = false
+    private(set) var revision = 0
+    private var previousStart: Int?
+
+    mutating func setEnabled(_ value: Bool) {
+        guard value != enabled else { return }
+        enabled = value
+        previousStart = nil
+        revision += 1
+    }
+
+    mutating func turn(from page: Int, facingVisible: Bool, to next: Int, total: Int?) {
+        revision += 1
+        previousStart = enabled && facingVisible && next == page + 2 && next == total ? page : nil
+    }
+
+    mutating func restore(page: Int, total: Int?) {
+        if page != total || previousStart != page - 2 { previousStart = nil }
+    }
+
+    func step(facingVisible: Bool) -> Int {
+        facingVisible || previousStart != nil ? 2 : 1
+    }
+
+    @discardableResult
+    mutating func invalidateNeighbour() -> Int {
+        revision += 1
+        return revision
+    }
+}
+
 /// A rendered page as it comes off the network, before it becomes reader
 /// content. Raw bytes rather than a decoded document so it can cross actor
 /// boundaries and be measured against a byte ceiling.

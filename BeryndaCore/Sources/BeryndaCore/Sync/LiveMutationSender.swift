@@ -49,7 +49,7 @@ public struct LiveMutationSender: MutationSending {
             }
         case let .quickAdd(request):
             let lists = try await library.bibliographyLists()
-            if request.isPresent(in: lists) { return .delivered }
+            if request.isInDefaultList(lists) { return .delivered }
             _ = try await library.quickAdd(request, idempotencyKey: idempotencyKey)
         }
         return .delivered

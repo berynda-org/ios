@@ -77,13 +77,13 @@ final class OfflineSync: ObservableObject {
 
     /// Run on connectivity, on returning to the foreground and after sign-in.
     @discardableResult
-    func sync(ownerID: UUID?) async -> OutboxFlushReport? {
+    func sync(ownerID: UUID?, foregroundRenameKey: String? = nil) async -> OutboxFlushReport? {
         guard !isSyncing else { return nil }
         isSyncing = true
         defer { isSyncing = false }
 
         var outcome: OutboxFlushReport?
-        if let ownerID, let sender {
+        if let ownerID {
             let session = account.sessionID
             func stillSignedIn() -> Bool {
                 account.sessionID == session && account.state == .authenticated && account.profile?.id == ownerID
@@ -91,11 +91,19 @@ final class OfflineSync: ObservableObject {
             let generation = await localPositions.historyGeneration
             guard stillSignedIn() else { return nil }
             if account.profile?.readingHistoryEnabled == false {
-                await outbox.clearPositions(ownerID: ownerID)
+                await localPositions.clearAll()
+                guard stillSignedIn() else { return nil }
+                guard await outbox.clearPositions(ownerID: ownerID) else {
+                    saveError = CocoaError(.fileWriteUnknown).localizedDescription
+                    return nil
+                }
                 guard stillSignedIn() else { return nil }
             }
-            let report = await outbox.flush(ownerID: ownerID, sender: sender)
+            guard let sender else { await maintainShelf(); return nil }
+            let report = await outbox.flush(ownerID: ownerID, sender: sender, foregroundRenameKey: foregroundRenameKey)
+            guard stillSignedIn() else { return nil }
             outcome = report
+            if report.storageFailed { saveError = CocoaError(.fileWriteUnknown).localizedDescription }
             if report.historyDisabled, stillSignedIn() {
                 await localPositions.clearAll()
                 await account.loadProfile()
@@ -135,7 +143,7 @@ final class OfflineSync: ObservableObject {
     func forgetQueuedWrites() async {
         pausedOwner = nil
         rejectedLists = []
-        await outbox.clear()
+        if !(await outbox.clear()) { saveError = CocoaError(.fileWriteUnknown).localizedDescription }
     }
 
     // MARK: Offline shelf

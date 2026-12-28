@@ -1,13 +1,24 @@
 {
   "sourceLanguage": "uk",
   "strings": {
-    "Не вдалося створити список «%@».": {
+    "Не вдалося зберегти список «%@».": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not create list “%@”."
+            "value": "Could not save list “%@”."
+          }
+        }
+      }
+    },
+    "Завантажити ще теми": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load more topics"
           }
         }
       }

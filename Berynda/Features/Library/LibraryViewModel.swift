@@ -74,6 +74,33 @@ final class LibraryViewModel: ObservableObject {
         return .queued
     }
 
+    /// A retry belongs to the session that sent the request, even if the same
+    /// person signs in again while the response is in flight.
+    private func submit(
+        _ mutation: PendingMutation,
+        key: String,
+        success: SaveResult = .saved,
+        send: () async throws -> Void
+    ) async -> SaveResult {
+        let session = account.sessionID
+        let owner = account.profile?.id
+        func current() -> Bool { session == account.sessionID && account.state == .authenticated }
+        do {
+            try await send()
+        } catch {
+            guard current() else { return .signInRequired }
+            if let queued = await queueIfOffline(error, key: key, owner: owner, mutation) {
+                return current() ? queued : .signInRequired
+            }
+            // Creation may have succeeded even if its response could not be read.
+            if case .createList = mutation { await reload() }
+            return current() ? .failed(error.localizedDescription) : .signInRequired
+        }
+        guard current() else { return .signInRequired }
+        await reload()
+        return current() ? success : .signInRequired
+    }
+
     func load() async {
         await load(keepingSnapshot: false)
     }
@@ -92,6 +119,9 @@ final class LibraryViewModel: ObservableObject {
         loadGeneration += 1
         let generation = loadGeneration
         let session = account.sessionID
+        func current() -> Bool {
+            generation == loadGeneration && session == account.sessionID && account.state == .authenticated
+        }
         guard account.state == .authenticated else {
             state = .signedOut
             return nil
@@ -106,7 +136,7 @@ final class LibraryViewModel: ObservableObject {
             async let lists = repository.bibliographyLists()
             async let saved = repository.savedCollections()
             let values = try await (recent, lists, saved)
-            guard generation == loadGeneration, session == account.sessionID, account.state == .authenticated else { return nil }
+            guard current() else { return nil }
             state = .loaded(
                 continueReading: account.profile?.readingHistoryEnabled == false ? Self.hiddenHistory : values.0,
                 lists: values.1,
@@ -114,9 +144,11 @@ final class LibraryViewModel: ObservableObject {
             )
             return nil
         } catch is CancellationError {
+            guard current(), case .loading = state else { return nil }
+            state = .failed(URLError(.cancelled).localizedDescription)
             return nil
         } catch {
-            guard generation == loadGeneration, session == account.sessionID, account.state == .authenticated else { return nil }
+            guard current() else { return nil }
             state = .failed(error.localizedDescription)
             return error
         }
@@ -146,8 +178,10 @@ final class LibraryViewModel: ObservableObject {
             state = .signedOut
             return
         }
-        guard case .signedOut = state else { return }
-        await load()
+        switch state {
+        case .signedOut, .failed: await load()
+        case .loading, .loaded: break
+        }
     }
 
     /// Whether `collection` is in the loaded snapshot of saved collections.
@@ -173,11 +207,13 @@ final class LibraryViewModel: ObservableObject {
         guard !isMutating else { return .inProgress }
         isMutating = true
         defer { isMutating = false }
+        let session = account.sessionID
         if saved {
             if case .loaded = state {
                 // The current snapshot can be used for duplicate detection.
             } else {
                 await load()
+                guard session == account.sessionID, account.state == .authenticated else { return .signInRequired }
                 guard case .loaded = state else {
                     if case let .failed(message) = state { return .failed(message) }
                     return .failed(L("Не вдалося перевірити збережені колекції."))
@@ -188,9 +224,12 @@ final class LibraryViewModel: ObservableObject {
         }
         do {
             try await repository.setCollectionSaved(slug: collection.slug, saved: saved)
+            guard session == account.sessionID else { return .signInRequired }
             await reload()
+            guard session == account.sessionID else { return .signInRequired }
             return saved ? .saved : .removed
         } catch {
+            guard session == account.sessionID else { return .signInRequired }
             return .failed(error.localizedDescription)
         }
     }
@@ -249,7 +288,7 @@ final class LibraryViewModel: ObservableObject {
             }
         }
         if request.isPresent(in: lists) { return .alreadySaved }
-        do {
+        return await submit(.quickAdd(request), key: key) {
             _ = try await repository.keyed(key).quickAdd(
                 workID: workID,
                 fileID: fileID,
@@ -257,11 +296,6 @@ final class LibraryViewModel: ObservableObject {
                 positionValue: position?.value,
                 pageNumber: page
             )
-            await reload()
-            return .saved
-        } catch {
-            if let queued = await queueIfOffline(error, key: key, owner: owner, .quickAdd(request)) { return queued }
-            return .failed(error.localizedDescription)
         }
     }
 
@@ -283,14 +317,8 @@ final class LibraryViewModel: ObservableObject {
             return .alreadySaved
         }
         let key = IdempotencyKey.make()
-        let owner = account.profile?.id
-        do {
+        return await submit(.addWork(listID: listID, workID: workID), key: key) {
             _ = try await repository.keyed(key).addWork(workID, toList: listID)
-            await reload()
-            return .saved
-        } catch {
-            if let queued = await queueIfOffline(error, key: key, owner: owner, .addWork(listID: listID, workID: workID)) { return queued }
-            return .failed(error.localizedDescription)
         }
     }
 
@@ -348,16 +376,8 @@ final class LibraryViewModel: ObservableObject {
         isMutating = true
         defer { isMutating = false }
         let key = IdempotencyKey.make()
-        let owner = account.profile?.id
-        do {
+        return await submit(.createList(title: clean), key: key) {
             _ = try await repository.keyed(key).createList(title: clean)
-            await reload()
-            return .saved
-        } catch {
-            if let queued = await queueIfOffline(error, key: key, owner: owner, .createList(title: clean)) { return queued }
-            // The list may exist even though the response could not be read.
-            await reload()
-            return .failed(error.localizedDescription)
         }
     }
 
@@ -390,7 +410,7 @@ final class LibraryViewModel: ObservableObject {
                 return .failed(CocoaError(.fileWriteUnknown).localizedDescription)
             }
             guard session == account.sessionID else { return .signInRequired }
-            let report = await offline.sync(ownerID: owner)
+            let report = await offline.sync(ownerID: owner, foregroundRenameKey: key)
             guard session == account.sessionID else { return .signInRequired }
             if report?.deliveredKeys.contains(key) == true {
                 await reload()
@@ -402,13 +422,8 @@ final class LibraryViewModel: ObservableObject {
             return .failed(report?.refusals[key] ?? APIError.invalidResponse.localizedDescription)
         }
         guard session == account.sessionID else { return .signInRequired }
-        do {
+        return await submit(.renameList(id: id, title: clean), key: key) {
             _ = try await repository.keyed(key).renameList(id: id, title: clean)
-            await reload()
-            return .saved
-        } catch {
-            if let queued = await queueIfOffline(error, key: key, owner: owner, .renameList(id: id, title: clean)) { return queued }
-            return .failed(error.localizedDescription)
         }
     }
 
@@ -418,14 +433,8 @@ final class LibraryViewModel: ObservableObject {
         isMutating = true
         defer { isMutating = false }
         let key = IdempotencyKey.make()
-        let owner = account.profile?.id
-        do {
+        return await submit(.deleteList(id: id), key: key, success: .removed) {
             try await repository.keyed(key).deleteList(id: id)
-            await reload()
-            return .removed
-        } catch {
-            if let queued = await queueIfOffline(error, key: key, owner: owner, .deleteList(id: id)) { return queued }
-            return .failed(error.localizedDescription)
         }
     }
 
@@ -435,14 +444,8 @@ final class LibraryViewModel: ObservableObject {
         isMutating = true
         defer { isMutating = false }
         let key = IdempotencyKey.make()
-        let owner = account.profile?.id
-        do {
+        return await submit(.removeItem(listID: listID, itemID: itemID), key: key, success: .removed) {
             try await repository.keyed(key).removeItem(listID: listID, itemID: itemID)
-            await reload()
-            return .removed
-        } catch {
-            if let queued = await queueIfOffline(error, key: key, owner: owner, .removeItem(listID: listID, itemID: itemID)) { return queued }
-            return .failed(error.localizedDescription)
         }
     }
 }

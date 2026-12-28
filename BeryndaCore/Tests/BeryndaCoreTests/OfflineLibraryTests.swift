@@ -3,9 +3,168 @@ import XCTest
 @testable import BeryndaCore
 
 final class OfflineLibraryTests: XCTestCase {
+    func testOnlyMatchingRevisionRenewsReadyCopy() throws {
+        let start = Date(timeIntervalSince1970: 1)
+        let now = Date(timeIntervalSince1970: 9)
+        let copy = OfflineCopy(fileID: fileID, workID: UUID(), title: "Book", authors: [],
+            kind: .content, totalPages: nil, maxAgeDays: 30, savedAt: start, lastOpenedAt: start,
+            lastValidatedAt: start, serverUpdatedAt: "a", byteCount: 20, needsRefresh: false)
+        func status(_ revision: String?, allowed: Bool = true) -> OfflineFileStatus {
+            OfflineFileStatus(id: fileID.uuidString, canSaveOffline: allowed, canRead: true, updatedAt: revision)
+        }
+        XCTAssertNil(copy.validated(by: status("a", allowed: false), at: now))
+        XCTAssertEqual(copy.validated(by: status(nil), at: now), copy)
+        XCTAssertEqual(copy.validated(by: status("a"), at: now)?.lastValidatedAt, now)
+        let stale = try XCTUnwrap(copy.validated(by: status("b"), at: now))
+        XCTAssertTrue(stale.needsRefresh)
+        XCTAssertEqual(stale.validated(by: status("a"), at: now)?.lastValidatedAt, start)
+    }
+
     private let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
-    func testSixthAuditShorterRetentionAppliesAfterOnlineOpen() async throws {
+    func testLateStatusCannotInvalidateReplacement() async throws {
+        struct DelayedStatus: OfflineStatusChecking {
+            let replace: @Sendable () async throws -> Void
+            func offlineStatus(fileIDs: [UUID]) async throws -> [OfflineFileStatus] {
+                try await replace()
+                return [OfflineFileStatus(id: fileIDs[0].uuidString, canSaveOffline: true, canRead: true, updatedAt: "A")]
+            }
+        }
+        let library = OfflineLibrary(directory: temporaryDirectory())
+        let source = OfflineSourceStub(info: try readerInfo(mode: "txt", delivery: "client_full",
+            offline: #"{"kind":"content","max_age_days":30}"#))
+        let id = fileID
+        let first = StatusStub(statuses: [OfflineFileStatus(id: id.uuidString, canSaveOffline: true, canRead: true, updatedAt: "A")])
+        let second = StatusStub(statuses: [OfflineFileStatus(id: id.uuidString, canSaveOffline: true, canRead: true, updatedAt: "B")])
+        try await library.save(fileID: id, from: source, checking: first)
+        let result = try await library.revalidate(using: DelayedStatus {
+            await library.remove(fileID: id)
+            try await library.save(fileID: id, from: source, checking: second)
+        })
+        let latest = await library.copy(fileID: id)
+        XCTAssertEqual(latest?.serverUpdatedAt, "B")
+        XCTAssertEqual(latest?.needsRefresh, false)
+        XCTAssertTrue(result.stale.isEmpty)
+    }
+
+    func testColdShelfRejectsManifestFromAnotherFolder() async throws {
+        let directory = temporaryDirectory()
+        let library = OfflineLibrary(directory: directory)
+        let info = try readerInfo(mode: "pdf", delivery: "server_pages",
+                                  offline: #"{"kind":"pages","total_pages":2,"max_age_days":30}"#)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: info))
+        let folder = directory.appendingPathComponent(fileID.uuidString.lowercased())
+        try FileManager.default.moveItem(at: folder, to: directory.appendingPathComponent(UUID().uuidString.lowercased()))
+        let shelf = await OfflineLibrary(directory: directory).copies()
+        XCTAssertTrue(shelf.isEmpty)
+    }
+
+    func testEmptyPageCannotStayReady() async throws {
+        let directory = temporaryDirectory()
+        let library = OfflineLibrary(directory: directory)
+        let info = try readerInfo(mode: "pdf", delivery: "server_pages",
+                                  offline: #"{"kind":"pages","total_pages":2,"max_age_days":30}"#)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: info))
+        let folder = directory.appendingPathComponent(fileID.uuidString.lowercased())
+        try Data().write(to: folder.appendingPathComponent("pages/2"))
+        let restarted = OfflineLibrary(directory: directory)
+        let shelf = await restarted.copies()
+        XCTAssertTrue(shelf.isEmpty)
+    }
+
+    func testShelfOmitsExpiredCopiesBeforeSync() async throws {
+        let clock = TestClock(Date())
+        let directory = temporaryDirectory()
+        let library = OfflineLibrary(directory: directory, now: { clock.now })
+        let info = try readerInfo(mode: "txt", delivery: "client_full",
+                                  offline: #"{"kind":"content","max_age_days":1}"#)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: info))
+        clock.advance(days: 2)
+        let restarted = OfflineLibrary(directory: directory, now: { clock.now })
+        let shelf = await restarted.copies()
+        let text = await restarted.text(fileID: fileID)
+        XCTAssertNil(text)
+        XCTAssertTrue(shelf.isEmpty)
+    }
+
+    func testNewPolicyDuringDownloadWins() async throws {
+        let clock = TestClock(Date())
+        let directory = temporaryDirectory()
+        let library = OfflineLibrary(directory: directory, now: { clock.now })
+        let info = try readerInfo(mode: "txt", delivery: "client_full",
+                                  offline: #"{"kind":"content","max_age_days":30}"#)
+        let latest = try readerInfo(mode: "txt", delivery: "client_full",
+                                    offline: #"{"kind":"content","max_age_days":1}"#)
+        let id = fileID
+        let live = OfflineAwareReaderRepository(live: OfflineSourceStub(info: latest), library: library)
+        let source = OfflineSourceStub(info: info)
+        await source.onContent { _ = try await live.info(fileID: id) }
+        let saved = try await library.save(fileID: id, from: source)
+        XCTAssertEqual(saved.maxAgeDays, 1)
+        let restarted = OfflineLibrary(directory: directory, now: { clock.now })
+        let metadata = await restarted.readerInfo(fileID: id)
+        XCTAssertEqual(metadata?.offline?.maxAgeDays, 1)
+        let calls = await source.callbackCount
+        XCTAssertEqual(calls, 1)
+        clock.advance(days: 2)
+        let content = await restarted.text(fileID: id)
+        XCTAssertNil(content)
+    }
+
+    func testUnknownRevisionDoesNotRenewOrRemoveCopy() async throws {
+        let clock = TestClock(Date())
+        let library = OfflineLibrary(directory: temporaryDirectory(), now: { clock.now })
+        let info = try readerInfo(mode: "txt", delivery: "client_full",
+                                  offline: #"{"kind":"content","max_age_days":3}"#)
+        let initial = StatusStub(statuses: [
+            OfflineFileStatus(id: fileID.uuidString, canSaveOffline: true, canRead: true, updatedAt: "A")
+        ])
+        let saved = try await library.save(fileID: fileID, from: OfflineSourceStub(info: info), checking: initial)
+        clock.advance(days: 2)
+        _ = try await library.revalidate(using: StatusStub(statuses: [
+            OfflineFileStatus(id: fileID.uuidString, canSaveOffline: true, canRead: true, updatedAt: nil)
+        ]))
+        let unchanged = await library.copy(fileID: fileID)
+        XCTAssertEqual(unchanged, saved)
+        clock.advance(days: 2)
+        let expired = await library.copies()
+        XCTAssertTrue(expired.isEmpty)
+    }
+
+    func testFormatChangeInvalidatesOldDownload() async throws {
+        let library = OfflineLibrary(directory: temporaryDirectory())
+        let plan = #"{"kind":"content","max_age_days":30}"#
+        let text = try readerInfo(mode: "txt", delivery: "client_full", offline: plan)
+        let epub = try readerInfo(mode: "epub", delivery: "client_full", offline: plan)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: text))
+        let live = OfflineAwareReaderRepository(live: OfflineSourceStub(info: epub), library: library)
+        _ = try await live.info(fileID: fileID)
+        let previous = await library.text(fileID: fileID)
+        XCTAssertNil(previous)
+    }
+
+    func testOpeningUnchangedRestrictedBookDoesNotAbortSave() async throws {
+        let library = OfflineLibrary(directory: temporaryDirectory())
+        let original = try readerInfo(mode: "pdf", delivery: "server_pages",
+                                      offline: #"{"kind":"pages","total_pages":1,"max_age_days":30}"#)
+        let json = String(decoding: try JSONEncoder().encode(original), as: UTF8.self)
+            .replacingOccurrences(of: #""can_copy_text":true"#, with: #""can_copy_text":false"#)
+        let info = try JSONDecoder().decode(ReaderInfo.self, from: Data(json.utf8))
+        XCTAssertFalse(info.rights.canCopyText)
+        let id = fileID
+        let live = OfflineAwareReaderRepository(live: OfflineSourceStub(info: info), library: library)
+        let source = OfflineSourceStub(info: info)
+        await source.onContent { _ = try await live.info(fileID: id) }
+        do {
+            try await library.save(fileID: id, from: source)
+        } catch {
+            XCTFail("Unchanged read and save rights should permit this save: \(error)")
+        }
+        let stored = await library.readerInfo(fileID: id)
+        XCTAssertEqual(stored?.rights.canCopyText, false)
+    }
+
+    func testShorterRetentionAppliesAfterOnlineOpen() async throws {
         let clock = TestClock(Date())
         let directory = temporaryDirectory()
         let library = OfflineLibrary(directory: directory, now: { clock.now })
@@ -20,7 +179,7 @@ final class OfflineLibraryTests: XCTestCase {
         XCTAssertNil(retained)
     }
 
-    func testSixthAuditMissingContentCannotStayReady() async throws {
+    func testMissingContentCannotStayReady() async throws {
         let directory = temporaryDirectory()
         let library = OfflineLibrary(directory: directory)
         let info = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":30}"#)
@@ -49,7 +208,7 @@ final class OfflineLibraryTests: XCTestCase {
         XCTAssertTrue(copies.isEmpty)
     }
 
-    func testSixthAuditStaleRevisionCannotRenewOldBytes() async throws {
+    func testStaleRevisionCannotRenewOldBytes() async throws {
         let clock = TestClock(Date())
         let library = OfflineLibrary(directory: temporaryDirectory(), now: { clock.now })
         let info = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":3}"#)
@@ -373,6 +532,10 @@ private actor OfflineSourceStub: ReaderRepository {
     let infoValue: ReaderInfo?
     private(set) var pageRequests: [Int] = []
 
+    private var duringContent: (@Sendable () async throws -> Void)?
+    private(set) var callbackCount = 0
+    func onContent(_ callback: @escaping @Sendable () async throws -> Void) { duringContent = callback }
+
     private let pairRequests: Bool
     private var waiter: CheckedContinuation<Void, Never>?
 
@@ -387,6 +550,10 @@ private actor OfflineSourceStub: ReaderRepository {
     }
 
     func text(fileID: UUID) async throws -> TextReaderContent {
+        if let duringContent {
+            try await duringContent()
+            callbackCount += 1
+        }
         if pairRequests {
             if let waiter { waiter.resume() }
             else { await withCheckedContinuation { waiter = $0 } }
@@ -400,6 +567,7 @@ private actor OfflineSourceStub: ReaderRepository {
 
     func pageImage(fileID: UUID, page: Int, width: Int) async throws -> Data {
         guard infoValue != nil else { throw APIError.transport }
+        try await duringContent?()
         pageRequests.append(page)
         return Data("page-\(page)".utf8)
     }

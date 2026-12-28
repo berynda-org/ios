@@ -104,12 +104,14 @@ public struct BibliographyList: Codable, Identifiable, Sendable, Equatable {
     public let isPinned: Bool
     public let workCount: Int
     public let items: [BibliographyItem]
+    let createdAt: String?
 
     enum CodingKeys: String, CodingKey {
         case id, title, description, visibility, items
         case citationStyle = "citation_style"
         case isPinned = "is_pinned"
         case workCount = "work_count"
+        case createdAt = "created_at"
     }
 }
 
@@ -124,6 +126,7 @@ extension BibliographyList {
         isPinned = try container.decode(Bool.self, forKey: .isPinned)
         workCount = try container.decode(Int.self, forKey: .workCount)
         items = try container.decode([BibliographyItem].self, forKey: .items)
+        createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
     }
 }
 

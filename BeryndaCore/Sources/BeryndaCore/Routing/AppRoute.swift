@@ -92,7 +92,9 @@ public enum AppRoute: Equatable, Hashable, Sendable {
     private static func readerPage(from url: URL) -> Int?? {
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         let pageItems = items.filter { $0.name == "p" || $0.name == "page" }
-        guard pageItems.count <= 1 else { return nil }
+        // The web reader may provide both aliases. Exact agreement is unambiguous.
+        guard Set(pageItems.map(\.name)).count == pageItems.count,
+              Set(pageItems.map(\.value)).count <= 1 else { return nil }
         guard let raw = pageItems.first?.value else {
             return pageItems.isEmpty ? .some(nil) : nil
         }

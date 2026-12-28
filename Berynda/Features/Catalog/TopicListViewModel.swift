@@ -22,7 +22,8 @@ final class TopicListViewModel: ObservableObject {
     private let repository: any CatalogRepository
     private var generation = 0
     private var currentPage = 0
-    private var hasNextPage = false
+    private var replacingRows = false
+    @Published private(set) var hasNextPage = false
     private var searchTask: Task<Void, Never>?
     /// Bounds the walk past pages that hold no roots, so a server that
     /// ignores `parent` costs a few requests per scroll, never the whole list.
@@ -51,6 +52,8 @@ final class TopicListViewModel: ObservableObject {
         generation += 1
         let requestGeneration = generation
         let term = searchTerm
+        replacingRows = true
+        defer { if requestGeneration == generation { replacingRows = false } }
         if !keepingContent { state = .loading }
         isLoadingNextPage = false
         do {
@@ -70,9 +73,15 @@ final class TopicListViewModel: ObservableObject {
     }
 
     func loadNextPage(after topic: TopicSummary) async {
+        guard topic.id == topics.last?.id else { return }
+        await loadMore()
+    }
+
+    /// The bounded walk may finish without a visible row to trigger pagination.
+    func loadMore() async {
         guard case .loaded = state,
-              topic.id == topics.last?.id,
               hasNextPage,
+              !replacingRows,
               !isLoadingNextPage
         else { return }
         let requestGeneration = generation
@@ -90,6 +99,7 @@ final class TopicListViewModel: ObservableObject {
 
     func searchChanged() {
         searchTask?.cancel()
+        replacingRows = true
         generation += 1
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
@@ -114,9 +124,9 @@ final class TopicListViewModel: ObservableObject {
                 search: term,
                 page: page
             )
-            // A topic known to hold nothing is a dead end to open.
+            // Counts include direct works only. A parent can still lead to subtopics.
             let rows = response.results.filter { topic in
-                (term != nil || topic.isRoot) && topic.workCount != 0
+                (term != nil || topic.isRoot) && (topic.workCount != 0 || !topic.children.isEmpty)
             }
             let hasNext = response.next != nil && !response.results.isEmpty
             if !rows.isEmpty || !hasNext || page - firstPage + 1 >= Self.maxPagesPerFetch {

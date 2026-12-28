@@ -20,6 +20,19 @@ public struct OfflineCopy: Codable, Sendable, Identifiable, Equatable {
 
     public var id: UUID { fileID }
 
+    /// Missing revision metadata cannot renew or invalidate a readable copy.
+    func validated(by status: OfflineFileStatus, at moment: Date) -> Self? {
+        guard status.canRead, status.canSaveOffline else { return nil }
+        guard let revision = status.updatedAt else { return self }
+        var result = self
+        if revision == serverUpdatedAt && !needsRefresh {
+            result.lastValidatedAt = moment
+        } else {
+            result.needsRefresh = true
+        }
+        return result
+    }
+
     /// Kept until this long after it was last opened or last confirmed by
     /// the server, whichever is later.
     public func expiresAt(calendar: Calendar = Calendar(identifier: .gregorian)) -> Date {
@@ -137,8 +150,32 @@ public actor OfflineLibrary {
     private let now: @Sendable () -> Date
     private var manifests: [UUID: OfflineCopy] = [:]
     private var didLoad = false
-    private var saving: Set<UUID> = []
-    private var invalidated: Set<UUID> = []
+    // All observations made while awaiting a download belong to that transfer.
+    private struct Transfer {
+        var invalidated = false
+        var policy: (rights: ReaderRights, days: Int?)?
+        var observedFormat: CopyFormat?
+
+        func validate(_ info: ReaderInfo) throws {
+            guard !invalidated else { throw OfflineSaveError.notAllowed }
+            if let observedFormat, observedFormat != CopyFormat(info) {
+                throw OfflineSaveError.notReady
+            }
+        }
+    }
+    private var transfers: [UUID: Transfer] = [:]
+    private var validationRequests: [UUID: UUID] = [:]
+    private struct CopyFormat: Equatable {
+        let mode: ReaderFormat
+        let kind: OfflinePolicy.Kind?
+        let pages: Int?
+
+        init(_ info: ReaderInfo) {
+            mode = info.renderingMode
+            kind = info.offline?.kind
+            pages = kind == .pages ? (info.offline?.totalPages ?? info.totalPages) : nil
+        }
+    }
 
     public init(
         directory: URL,
@@ -161,9 +198,13 @@ public actor OfflineLibrary {
     // MARK: Shelf
 
     public func copies() -> [OfflineCopy] {
-        loadIfNeeded()
-        for copy in Array(manifests.values) where !saving.contains(copy.fileID) {
-            if !complete(copy, in: folder(for: copy.fileID)) { remove(fileID: copy.fileID) }
+        // The first eviction loads and validates every folder in this actor turn.
+        let alreadyLoaded = didLoad
+        evictExpired()
+        if alreadyLoaded {
+            for copy in Array(manifests.values) where transfers[copy.fileID] == nil {
+                if !complete(copy, in: folder(for: copy.fileID)) { remove(fileID: copy.fileID) }
+            }
         }
         return manifests.values.sorted {
             $0.title.localizedStandardCompare($1.title) == .orderedAscending
@@ -171,17 +212,16 @@ public actor OfflineLibrary {
     }
 
     public func copy(fileID: UUID) -> OfflineCopy? {
-        loadIfNeeded()
-        return manifests[fileID]
+        usableCopy(fileID)
     }
 
     public func totalBytes() -> Int64 {
-        loadIfNeeded()
+        evictExpired()
         return manifests.values.reduce(0) { $0 + $1.byteCount }
     }
 
     public func isSaving(fileID: UUID) -> Bool {
-        saving.contains(fileID)
+        transfers[fileID] != nil
     }
 
     /// Fetches everything the policy allows into a staging folder, then puts
@@ -195,12 +235,9 @@ public actor OfflineLibrary {
         progress: @escaping @Sendable (Double) -> Void = { _ in }
     ) async throws -> OfflineCopy {
         loadIfNeeded()
-        guard !saving.contains(fileID) else { throw OfflineSaveError.inProgress }
-        saving.insert(fileID)
-        defer {
-            saving.remove(fileID)
-            invalidated.remove(fileID)
-        }
+        guard transfers[fileID] == nil else { throw OfflineSaveError.inProgress }
+        transfers[fileID] = Transfer()
+        defer { transfers[fileID] = nil }
 
         func revision() async throws -> String? {
             guard let checker else { return nil }
@@ -233,6 +270,7 @@ public actor OfflineLibrary {
         let budget = availableBytes()
         var bytes: Int64 = 0
         func store(_ data: Data, as name: String) throws {
+            guard !data.isEmpty else { throw OfflineSaveError.notReady }
             bytes += Int64(data.count)
             guard bytes <= budget else { throw OfflineSaveError.storageFull }
             try ProtectedStorage.write(data, to: staging.appendingPathComponent(name, isDirectory: false))
@@ -270,10 +308,17 @@ public actor OfflineLibrary {
 
         guard try await revision() == version else { throw OfflineSaveError.notReady }
         try Task.checkCancellation()
-        let infoData = try Self.publicInfo(JSONEncoder().encode(info))
+        // An online open can observe newer policy while the bytes are being fetched.
+        // No suspension between validating this transfer and publishing it.
+        guard let transfer = transfers[fileID] else { throw OfflineSaveError.notReady }
+        try transfer.validate(info)
+        let latest = transfer.policy
+        var infoData = try Self.publicInfo(JSONEncoder().encode(info))
+        if let latest {
+            infoData = try Self.applying(latest.rights, days: latest.days, to: infoData)
+        }
         try store(infoData, as: "info.json")
         // Another save or a rights change could have completed during any await.
-        guard !invalidated.contains(fileID) else { throw OfflineSaveError.notAllowed }
         guard bytes <= availableBytes() else { throw OfflineSaveError.storageFull }
         let moment = now()
         let copy = OfflineCopy(
@@ -283,7 +328,7 @@ public actor OfflineLibrary {
             authors: info.book.authors,
             kind: policy.kind,
             totalPages: totalPages,
-            maxAgeDays: policy.maxAgeDays,
+            maxAgeDays: latest?.days ?? policy.maxAgeDays,
             savedAt: moment,
             lastOpenedAt: moment,
             lastValidatedAt: moment,
@@ -302,20 +347,28 @@ public actor OfflineLibrary {
         }
         keepStaging = true
         ProtectedStorage.excludeFromBackup(destination)
+        validationRequests[fileID] = nil
         manifests[fileID] = copy
         return copy
     }
 
     public func remove(fileID: UUID) {
-        if saving.contains(fileID) { invalidated.insert(fileID) }
+        transfers[fileID]?.invalidated = true
+        discardCopy(fileID)
+    }
+
+    // Evicting obsolete bytes must not cancel an in-progress replacement.
+    private func discardCopy(_ fileID: UUID) {
         loadIfNeeded()
         try? FileManager.default.removeItem(at: folder(for: fileID))
+        validationRequests[fileID] = nil
         manifests[fileID] = nil
     }
 
     public func removeAll() {
-        invalidated.formUnion(saving)
+        for id in Array(transfers.keys) { transfers[id]?.invalidated = true }
         try? FileManager.default.removeItem(at: directory)
+        validationRequests.removeAll()
         manifests.removeAll()
     }
 
@@ -326,7 +379,7 @@ public actor OfflineLibrary {
     public func readerInfo(fileID: UUID) -> ReaderInfo? {
         guard let copy = usableCopy(fileID) else { return nil }
         guard complete(copy, in: folder(for: fileID)) else {
-            if !saving.contains(fileID) { remove(fileID: fileID) }
+            if transfers[fileID] == nil { remove(fileID: fileID) }
             return nil
         }
         guard let raw = try? Data(contentsOf: folder(for: fileID).appendingPathComponent("info.json")),
@@ -344,7 +397,7 @@ public actor OfflineLibrary {
         loadIfNeeded()
         guard let copy = manifests[fileID] else { return nil }
         guard copy.expiresAt() >= now() else {
-            remove(fileID: fileID)
+            discardCopy(fileID)
             return nil
         }
         return copy
@@ -369,12 +422,19 @@ public actor OfflineLibrary {
             .appendingPathComponent(String(page)))
     }
 
+    fileprivate func openedOnline(fileID: UUID, info: ReaderInfo) {
+        let format = CopyFormat(info)
+        transfers[fileID]?.observedFormat = format
+        if let saved = readerInfo(fileID: fileID), CopyFormat(saved) != format {
+            discardCopy(fileID)
+        }
+        noteOpened(fileID: fileID, liveRights: info.rights, maxAgeDays: info.offline?.maxAgeDays)
+    }
+
     /// Opening a copy restarts its keep-alive window.
     public func noteOpened(fileID: UUID, liveRights: ReaderRights? = nil, maxAgeDays: Int? = nil) {
         loadIfNeeded()
-        if liveRights?.canCopyText == false, saving.contains(fileID) {
-            invalidated.insert(fileID)
-        }
+        if let liveRights { transfers[fileID]?.policy = (liveRights, maxAgeDays) }
         guard var copy = usableCopy(fileID) else { return }
         let retentionChanged = maxAgeDays.map { $0 != copy.maxAgeDays } ?? false
         if let maxAgeDays { copy.maxAgeDays = maxAgeDays }
@@ -383,14 +443,7 @@ public actor OfflineLibrary {
             let url = folder(for: fileID).appendingPathComponent("info.json")
             do {
                 let old = try Data(contentsOf: url)
-                guard var info = try JSONSerialization.jsonObject(with: Self.publicInfo(old)) as? [String: Any]
-                else { throw CocoaError(.fileReadCorruptFile) }
-                info["rights"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(liveRights))
-                if let maxAgeDays, var policy = info["offline"] as? [String: Any] {
-                    policy["max_age_days"] = maxAgeDays
-                    info["offline"] = policy
-                }
-                let updated = try JSONSerialization.data(withJSONObject: info)
+                let updated = try Self.applying(liveRights, days: maxAgeDays, to: Self.publicInfo(old))
                 let delta = Int64(updated.count - old.count)
                 guard totalBytes() + delta <= capacity else { throw OfflineSaveError.storageFull }
                 try ProtectedStorage.write(updated, to: url)
@@ -412,7 +465,7 @@ public actor OfflineLibrary {
         loadIfNeeded()
         let moment = now()
         let expired = manifests.values.filter { $0.expiresAt() < moment }.map(\.fileID)
-        for fileID in expired { remove(fileID: fileID) }
+        for fileID in expired { discardCopy(fileID) }
         return expired
     }
 
@@ -424,25 +477,23 @@ public actor OfflineLibrary {
         var result = OfflineRevalidation()
         let ids = Array(manifests.keys)
         guard !ids.isEmpty else { return result }
+        let request = UUID()
+        for id in ids { validationRequests[id] = request }
+        defer {
+            for id in ids where validationRequests[id] == request { validationRequests[id] = nil }
+        }
         let statuses = try await checker.offlineStatus(fileIDs: ids)
         let moment = now()
         for status in statuses {
-            guard let fileID = UUID(uuidString: status.id), var copy = manifests[fileID] else { continue }
-            guard status.canRead, status.canSaveOffline else {
+            guard let fileID = UUID(uuidString: status.id), validationRequests[fileID] == request,
+                  let existing = manifests[fileID] else { continue }
+            guard let copy = existing.validated(by: status, at: moment) else {
                 remove(fileID: fileID)
                 result.removed.append(fileID)
                 continue
             }
-            // Only a matching revision confirms the bytes we actually have.
-            if let updated = status.updatedAt {
-                if copy.serverUpdatedAt == updated && !copy.needsRefresh {
-                    copy.lastValidatedAt = moment
-                } else {
-                    copy.needsRefresh = true
-                }
-            }
             if copy.needsRefresh { result.stale.append(fileID) }
-            update(copy)
+            if copy != existing { update(copy) }
         }
         return result
     }
@@ -466,21 +517,33 @@ public actor OfflineLibrary {
     private func complete(_ copy: OfflineCopy, in folder: URL) -> Bool {
         guard let raw = try? Data(contentsOf: folder.appendingPathComponent("info.json")),
               let info = try? JSONDecoder().decode(ReaderInfo.self, from: Self.publicInfo(raw)) else { return false }
-        let manager = FileManager.default
+        func hasContent(_ file: URL) -> Bool {
+            guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true, (values.fileSize ?? 0) > 0 else { return false }
+            return FileManager.default.isReadableFile(atPath: file.path)
+        }
         switch copy.kind {
         case .content:
             let name = info.renderingMode == .epub ? "content.epub" : "content.json"
-            return manager.isReadableFile(atPath: folder.appendingPathComponent(name).path)
+            return hasContent(folder.appendingPathComponent(name))
         case .pages:
             guard let count = copy.totalPages, count > 0 else { return false }
             let pages = folder.appendingPathComponent("pages")
-            guard let names = try? manager.contentsOfDirectory(atPath: pages.path),
-                  names.count >= count else { return false }
-            let available = Set(names)
-            return (1...count).allSatisfy { available.contains(String($0)) }
+            return (1...count).allSatisfy { hasContent(pages.appendingPathComponent(String($0))) }
         case .unsupported:
             return false
         }
+    }
+
+    private static func applying(_ rights: ReaderRights, days: Int?, to data: Data) throws -> Data {
+        guard var info = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { throw CocoaError(.fileReadCorruptFile) }
+        info["rights"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(rights))
+        if let days, var policy = info["offline"] as? [String: Any] {
+            policy["max_age_days"] = days
+            info["offline"] = policy
+        }
+        return try JSONSerialization.data(withJSONObject: info)
     }
 
     // A download can outlive the account that fetched it.
@@ -508,6 +571,7 @@ public actor OfflineLibrary {
             }
             guard let data = try? Data(contentsOf: entry.appendingPathComponent("manifest.json")),
                   let copy = try? JSONDecoder().decode(OfflineCopy.self, from: data),
+                  entry.lastPathComponent == copy.fileID.uuidString.lowercased(),
                   complete(copy, in: entry)
             else {
                 try? fileManager.removeItem(at: entry)
@@ -540,7 +604,7 @@ public struct OfflineAwareReaderRepository: ReaderRepository {
             // and rights. Saved pages and content are still used below.
             let info = try await live.info(fileID: fileID)
             if info.rights.canRead && info.rights.canSaveOffline {
-                await library.noteOpened(fileID: fileID, liveRights: info.rights, maxAgeDays: info.offline?.maxAgeDays)
+                await library.openedOnline(fileID: fileID, info: info)
             } else {
                 await library.remove(fileID: fileID)
             }

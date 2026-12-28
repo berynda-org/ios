@@ -72,9 +72,7 @@ final class CatalogFilterTests: XCTestCase {
         model.query = " Шевченко "
         await model.load()
         // The lookup runs beside the works request; wait for it to land.
-        for _ in 0..<50 where model.authorHits.isEmpty {
-            try await Task.sleep(for: .milliseconds(20))
-        }
+        await model.settleEntitySearch()
         XCTAssertEqual(model.authorHits.map(\.label), ["Тарас Шевченко"])
         XCTAssertEqual(model.periodicalHits.map(\.label), ["Шевченківський вісник"])
 
@@ -98,13 +96,6 @@ final class CatalogFilterTests: XCTestCase {
         let requests = await repository.workRequests
         XCTAssertEqual(requests.map(\.filters), [WorkFilters(readableOnly: true, topic: reference)])
         XCTAssertNil(requests.first?.search ?? nil)
-    }
-
-    func testUkrainianPluralAgreement() {
-        let forms = [1, 2, 5, 11, 21, 22, 112].map {
-            UkrainianPlural.form($0, one: "твір", few: "твори", many: "творів")
-        }
-        XCTAssertEqual(forms, ["твір", "твори", "творів", "творів", "твір", "твори", "творів"])
     }
 
     func testTopicRootsSurviveAServerThatIgnoresTheParentFilter() async throws {

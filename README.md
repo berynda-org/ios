@@ -14,7 +14,7 @@ the server contract: a small permitted source, an extracted single-page PDF,
 or a server-rendered page image. If file/page download rights are absent, the
 client always uses the rendered-image path even if a less restrictive server
 configuration advertises client delivery. Digital publications are rendered
-with the stable Readium 3.11.0 toolkit, which is pinned exactly in
+with the stable Readium 3.11.1 toolkit, which is pinned exactly in
 `project.yml`; its internal state does not expose a format chooser.
 
 Remote subresources embedded in a publication are blocked to prevent tracking

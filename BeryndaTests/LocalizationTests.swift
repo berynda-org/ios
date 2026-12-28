@@ -61,6 +61,18 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(L("\(many) видань"), "5 editions")
     }
 
+    func testWorkAndPageCountsUseTheCompiledCatalog() {
+        let counts = [1, 2, 5, 11, 21, 22, 112]
+        UserDefaults.standard.set("uk", forKey: AppLanguage.storageKey)
+        XCTAssertEqual(counts.map { L("\($0) творів") },
+                       ["1 твір", "2 твори", "5 творів", "11 творів", "21 твір", "22 твори", "112 творів"])
+        XCTAssertEqual(counts.map { L("\($0) сторінок") },
+                       ["1 сторінка", "2 сторінки", "5 сторінок", "11 сторінок", "21 сторінка", "22 сторінки", "112 сторінок"])
+        UserDefaults.standard.set("en", forKey: AppLanguage.storageKey)
+        XCTAssertEqual(counts.prefix(2).map { L("\($0) творів") }, ["1 work", "2 works"])
+        XCTAssertEqual(counts.prefix(2).map { L("\($0) сторінок") }, ["1 page", "2 pages"])
+    }
+
     func testCorePackageCopyFollowsTheChoice() {
         UserDefaults.standard.set("en", forKey: AppLanguage.storageKey)
         XCTAssertEqual(CoreLocalization.string("Матеріал не знайдено."), "Not found.")

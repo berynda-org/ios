@@ -19,8 +19,7 @@ final class CatalogViewModel: ObservableObject {
     @Published private(set) var nextPageError: String?
     @Published var query = ""
     @Published var filters = WorkFilters()
-    /// Options for the filter sheet. `nil` until first asked for, and left
-    /// as it was when a lookup fails: the sheet still works without counts.
+    /// Show counts only for the current search. The sheet works without them.
     @Published private(set) var facets: WorkFacets?
     /// People and periodicals matching the search, shown above the works.
     @Published private(set) var authorHits: [CrossSearchHit] = []
@@ -32,6 +31,10 @@ final class CatalogViewModel: ObservableObject {
     private let recentlyViewed: RecentlyViewedStore?
     private var searchTask: Task<Void, Never>?
     private var entityTask: Task<Void, Never>?
+
+#if DEBUG
+    func settleEntitySearch() async { await entityTask?.value }
+#endif
     /// The term `authorHits` answers, so a filter change does not repeat
     /// a lookup the filters do not affect.
     private var entityTerm: String?
@@ -49,6 +52,7 @@ final class CatalogViewModel: ObservableObject {
     }
     private var refreshing = false
     private var facetsKey: FacetsKey?
+    private var facetsGeneration = 0
 
     init(repository: any CatalogRepository, recentlyViewed: RecentlyViewedStore? = nil) {
         self.repository = repository
@@ -186,6 +190,7 @@ final class CatalogViewModel: ObservableObject {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard term != entityTerm else { return }
         entityTask?.cancel()
+        entityTerm = nil
         authorHits = []
         periodicalHits = []
         guard term.count >= 2 else {
@@ -195,11 +200,11 @@ final class CatalogViewModel: ObservableObject {
             return
         }
         entityTask = Task { [weak self, repository] in
-            let hits = (try? await repository.crossSearch(
+            guard let hits = try? await repository.crossSearch(
                 query: term,
                 types: ["person", "periodical"],
                 limit: 5
-            )) ?? []
+            ) else { return }
             guard !Task.isCancelled, let self,
                   self.query.trimmingCharacters(in: .whitespacesAndNewlines) == term
             else { return }
@@ -216,13 +221,22 @@ final class CatalogViewModel: ObservableObject {
     /// The options are counted without the sheet's own choices (language,
     /// type, years), so picking one does not hide the others; the search,
     /// the readable switch and the topic still narrow them.
-    func loadFacetsIfNeeded() async {
-        let key = FacetsKey(
+    private var currentFacetsKey: FacetsKey {
+        FacetsKey(
             query: query.nilIfBlank,
             filters: WorkFilters(readableOnly: filters.readableOnly, topic: filters.topic).foldingJournalIssues
         )
+    }
+
+    func loadFacetsIfNeeded() async {
+        let key = currentFacetsKey
         guard key != facetsKey else { return }
-        guard let loaded = try? await repository.facets(search: key.query, filters: key.filters) else { return }
+        facetsGeneration += 1
+        let generation = facetsGeneration
+        facets = nil
+        facetsKey = nil
+        guard let loaded = try? await repository.facets(search: key.query, filters: key.filters),
+              !Task.isCancelled, generation == facetsGeneration, key == currentFacetsKey else { return }
         facets = loaded
         facetsKey = key
     }

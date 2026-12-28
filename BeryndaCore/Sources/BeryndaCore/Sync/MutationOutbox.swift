@@ -38,6 +38,17 @@ public struct QuickAddRequest: Codable, Sendable, Equatable {
         self.pageNumber = pageNumber
     }
 
+    /// Replay must verify the server's quick-add destination, independent of pin order.
+    func isInDefaultList(_ lists: [BibliographyList]) -> Bool {
+        func created(_ list: BibliographyList) -> Date {
+            guard let raw = list.createdAt else { return .distantFuture }
+            return serverDate(raw) ?? .distantFuture
+        }
+        let candidates = lists.filter { $0.title == "Мій список" } // l10n-ignore: server-defined list identity
+        guard let target = candidates.min(by: { created($0) < created($1) }) else { return false }
+        return isPresent(in: [target])
+    }
+
     public func isPresent(in lists: [BibliographyList]) -> Bool {
         lists.lazy.flatMap(\.items).contains { item in
             guard let fileID else {
@@ -96,7 +107,7 @@ public struct OutboxEntry: Codable, Sendable, Identifiable, Equatable {
 
     var pendingListTitle: String? {
         switch mutation {
-        case let .createList(title), let .createListWithWork(title, _, _): return title
+        case let .createList(title), let .createListWithWork(title, _, _), let .renameList(_, title): return title
         default: return nil
         }
     }
@@ -125,6 +136,7 @@ public protocol MutationSending: Sendable {
 }
 
 public struct OutboxFlushReport: Sendable, Equatable {
+    public var storageFailed = false
     public var historyDisabled = false
     public var delivered = 0
     public internal(set) var deliveredKeys: Set<String> = []
@@ -145,15 +157,14 @@ public actor MutationOutbox {
     /// Attempts after which an entry that keeps failing is given up on.
     static let maximumAttempts = 50
 
-    private let fileURL: URL?
-    private var queue: [OutboxEntry] = []
-    private var didLoad = false
+    private var storage: OutboxStorage
+    private var queue: [OutboxEntry] { storage.queue }
     private var isFlushing = false
     private var sessionGeneration = UUID()
 
     /// `fileURL` nil keeps the queue in memory only (tests, UI tests).
     public init(fileURL: URL?) {
-        self.fileURL = fileURL
+        storage = OutboxStorage(fileURL: fileURL)
     }
 
     public static func defaultFileURL() -> URL? {
@@ -167,15 +178,10 @@ public actor MutationOutbox {
 
     /// Only this owner's pending position competes with the live reader response.
     public func resumePosition(ownerID: UUID, fileID: UUID, remote: ReadingPosition?) -> ReadingPosition? {
-        loadIfNeeded()
+        storage.loadIfNeeded()
         guard let entry = queue.last(where: { $0.ownerID == ownerID && $0.mutation.positionFileID == fileID }),
               case let .readingPosition(_, update, time) = entry.mutation else { return remote }
-        if let stamp = remote?.lastReadAt {
-            let formatter = ISO8601DateFormatter()
-            let whole = formatter.date(from: stamp)
-            formatter.formatOptions.insert(.withFractionalSeconds)
-            if let date = whole ?? formatter.date(from: stamp), date > time { return remote }
-        }
+        if let stamp = remote?.lastReadAt, let date = serverDate(stamp), date > time { return remote }
         return ReadingPosition(
             positionType: update.positionType, positionValue: update.positionValue,
             progressPercent: update.progressPercent, totalPages: update.totalPages,
@@ -184,20 +190,20 @@ public actor MutationOutbox {
     }
 
     public func retirePosition(ownerID: UUID, fileID: UUID, through time: Date) {
-        loadIfNeeded()
+        storage.loadIfNeeded()
         guard let entry = queue.first(where: { $0.ownerID == ownerID && $0.mutation.positionFileID == fileID }),
               case let .readingPosition(_, _, recordedAt) = entry.mutation, recordedAt <= time else { return }
         remove(entry.id)
     }
 
     public func entries() -> [OutboxEntry] {
-        loadIfNeeded()
+        storage.loadIfNeeded()
         return queue
     }
 
     /// Keep a newer rename behind any in-flight delivery of the old one.
     public func hasPendingRename(ownerID: UUID, listID: UUID) -> Bool {
-        loadIfNeeded()
+        storage.loadIfNeeded()
         return queue.contains { $0.ownerID == ownerID && $0.mutation.renamedListID == listID }
     }
 
@@ -208,20 +214,20 @@ public actor MutationOutbox {
         idempotencyKey: String = IdempotencyKey.make(),
         now: Date = Date()
     ) -> Bool {
-        loadIfNeeded()
-        let previous = queue
+        guard storage.loadIfNeeded() else { return false }
+        var next = queue
         if case let .readingPosition(fileID, _, reached) = mutation {
             if queue.contains(where: {
                 guard $0.ownerID == ownerID,
                       case let .readingPosition(id, _, previous) = $0.mutation else { return false }
                 return id == fileID && previous > reached
             }) { return true }
-            queue.removeAll { $0.ownerID == ownerID && $0.mutation.positionFileID == fileID }
+            next.removeAll { $0.ownerID == ownerID && $0.mutation.positionFileID == fileID }
         }
         if let id = mutation.renamedListID {
-            queue.removeAll { $0.ownerID == ownerID && $0.mutation.renamedListID == id }
+            next.removeAll { $0.ownerID == ownerID && $0.mutation.renamedListID == id }
         }
-        queue.append(OutboxEntry(
+        next.append(OutboxEntry(
             id: UUID(),
             ownerID: ownerID,
             idempotencyKey: IdempotencyKey.isValid(idempotencyKey) ? idempotencyKey : IdempotencyKey.make(),
@@ -229,22 +235,17 @@ public actor MutationOutbox {
             attempts: 0,
             mutation: mutation
         ))
-        guard persist() else {
-            queue = previous
-            return false
-        }
-        return true
+        return storage.commit(next)
     }
 
     /// The history preference does not apply to explicit list edits.
-    public func clearPositions(ownerID: UUID? = nil) {
-        loadIfNeeded()
-        queue.removeAll { (ownerID == nil || $0.ownerID == ownerID) && $0.mutation.positionFileID != nil }
-        persist()
+    @discardableResult
+    public func clearPositions(ownerID: UUID? = nil) -> Bool {
+        storage.erase(.positions(ownerID))
     }
 
     public func rejectedListTitles(ownerID: UUID) -> [String] {
-        loadIfNeeded()
+        storage.loadIfNeeded()
         return queue.compactMap {
             guard $0.ownerID == ownerID, $0.refused == true else { return nil }
             return $0.pendingListTitle
@@ -252,14 +253,13 @@ public actor MutationOutbox {
     }
 
     public func hasPausedEdits(ownerID: UUID) -> Bool {
-        loadIfNeeded()
+        storage.loadIfNeeded()
         return queue.contains { $0.ownerID == ownerID && $0.attempts >= Self.maximumAttempts }
     }
 
     public func resolvePaused(ownerID: UUID, retry: Bool) -> Bool {
-        loadIfNeeded()
-        let previous = queue
-        queue = queue.compactMap { entry in
+        guard storage.loadIfNeeded() else { return false }
+        let next = queue.compactMap { entry -> OutboxEntry? in
             guard entry.ownerID == ownerID, entry.attempts >= Self.maximumAttempts else { return entry }
             guard retry else { return nil }
             var resumed = entry
@@ -267,23 +267,26 @@ public actor MutationOutbox {
             resumed.refused = nil
             return resumed
         }
-        guard persist() else { queue = previous; return false }
-        return true
+        return storage.commit(next)
     }
 
-    public func clear() {
+    @discardableResult
+    public func clear() -> Bool {
         sessionGeneration = UUID()
-        loadIfNeeded()
-        queue.removeAll()
-        persist()
+        return storage.erase(.all)
     }
 
     /// Sends what `ownerID` owes, oldest first. Writes queued by another
     /// account are dropped, never sent. A transient failure stops the flush
-    /// and keeps the rest for next time. Rejected list creations wait for manual resolution.
-    public func flush(ownerID: UUID, sender: any MutationSending) async -> OutboxFlushReport {
-        loadIfNeeded()
+    /// and keeps the rest for next time. Preserve rejected list titles unless
+    /// the editor is waiting to present that rename's rejection directly.
+    public func flush(
+        ownerID: UUID,
+        sender: any MutationSending,
+        foregroundRenameKey: String? = nil
+    ) async -> OutboxFlushReport {
         var report = OutboxFlushReport()
+        guard storage.loadIfNeeded() else { report.storageFailed = true; return report }
         guard !isFlushing else {
             report.remaining = queue.count
             return report
@@ -293,9 +296,12 @@ public actor MutationOutbox {
 
         let foreign = queue.filter { $0.ownerID != ownerID }.count
         if foreign > 0 {
-            queue.removeAll { $0.ownerID != ownerID }
+            guard storage.commit(queue.filter { $0.ownerID == ownerID }) else {
+                report.storageFailed = true
+                report.remaining = queue.count
+                return report
+            }
             report.dropped += foreign
-            persist()
         }
 
         let generation = sessionGeneration
@@ -309,11 +315,14 @@ public actor MutationOutbox {
                 if delivery == .historyDisabled {
                     report.historyDisabled = true
                     report.superseded.removeAll()
-                    clearPositions(ownerID: ownerID)
+                    guard clearPositions(ownerID: ownerID) else {
+                        report.storageFailed = true
+                        break
+                    }
                     continue
                 }
                 guard queue.contains(where: { $0.id == entry.id }) else { continue }
-                remove(entry.id)
+                guard remove(entry.id) else { report.storageFailed = true; break }
                 report.delivered += 1
                 report.deliveredKeys.insert(entry.idempotencyKey)
                 if case let .superseded(position) = delivery {
@@ -322,16 +331,18 @@ public actor MutationOutbox {
             } catch {
                 guard queue.contains(where: { $0.id == entry.id }) else { continue }
                 if Self.isTransient(error) {
-                    bumpAttempts(entry.id)
+                    report.storageFailed = !bumpAttempts(entry.id)
                     break
                 }
-                if entry.pendingListTitle != nil,
+                if entry.pendingListTitle != nil, entry.idempotencyKey != foregroundRenameKey,
                    let index = queue.firstIndex(where: { $0.id == entry.id }) {
-                    queue[index].attempts = Self.maximumAttempts
-                    queue[index].refused = true
-                    persist()
-                } else {
-                    remove(entry.id)
+                    var next = queue
+                    next[index].attempts = Self.maximumAttempts
+                    next[index].refused = true
+                    guard storage.commit(next) else { report.storageFailed = true; break }
+                } else if !remove(entry.id) {
+                    report.storageFailed = true
+                    break
                 }
                 report.refusals[entry.idempotencyKey] = error.localizedDescription
                 report.dropped += 1
@@ -357,40 +368,16 @@ public actor MutationOutbox {
         return false
     }
 
-    private func remove(_ id: UUID) {
-        queue.removeAll { $0.id == id }
-        persist()
-    }
-
-    private func bumpAttempts(_ id: UUID) {
-        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
-        queue[index].attempts += 1
-        persist()
-    }
-
-    private func loadIfNeeded() {
-        guard !didLoad else { return }
-        didLoad = true
-        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return }
-        // An unreadable queue is discarded rather than retried forever.
-        queue = (try? JSONDecoder().decode([OutboxEntry].self, from: data)) ?? []
-    }
-
     @discardableResult
-    private func persist() -> Bool {
-        guard let fileURL else { return true }
-        do {
-            if queue.isEmpty {
-                if FileManager.default.fileExists(atPath: fileURL.path) {
-                    try FileManager.default.removeItem(at: fileURL)
-                }
-            } else {
-                try ProtectedStorage.write(JSONEncoder().encode(queue), to: fileURL)
-            }
-            return true
-        } catch {
-            return false
-        }
+    private func remove(_ id: UUID) -> Bool {
+        storage.commit(queue.filter { $0.id != id })
+    }
+
+    private func bumpAttempts(_ id: UUID) -> Bool {
+        guard let index = queue.firstIndex(where: { $0.id == id }) else { return true }
+        var next = queue
+        next[index].attempts += 1
+        return storage.commit(next)
     }
 }
 
@@ -421,4 +408,11 @@ enum ProtectedStorage {
         var target = url
         try? target.setResourceValues(values)
     }
+}
+
+
+private func serverDate(_ raw: String) -> Date? {
+    let formatter = ISO8601DateFormatter()
+    if raw.contains(".") { formatter.formatOptions.insert(.withFractionalSeconds) }
+    return formatter.date(from: raw)
 }

@@ -3,6 +3,14 @@ import XCTest
 @testable import BeryndaCore
 
 final class ReadingLocatorTests: XCTestCase {
+    func testLegacyAndroidRouteMatchesStoredChapter() throws {
+        let saved = ReadingLocator(href: "chapter.xhtml", progression: 0.123456789, totalProgression: 0.6)
+        let route = try XCTUnwrap(ReadingLocator.linkValue("e1:0.123457:chapter.xhtml"))
+        XCTAssertTrue(saved.matchesBookmark(route))
+        XCTAssertFalse(saved.matchesBookmark(ReadingLocator(href: "chapter.xhtml", progression: 0.123459)))
+        XCTAssertFalse(saved.matchesBookmark(ReadingLocator(href: "next.xhtml", progression: 0.123457)))
+    }
+
     func testEncodesTheKeysTheAPIStores() throws {
         let locator = ReadingLocator(
             href: "OEBPS/ch01.xhtml",

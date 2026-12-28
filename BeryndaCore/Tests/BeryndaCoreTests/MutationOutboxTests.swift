@@ -9,7 +9,61 @@ final class MutationOutboxTests: XCTestCase {
     private let owner = UUID(uuidString: "99999999-9999-9999-9999-999999999999")!
     private let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
-    func testSixthAuditLateSaveDoesNotReplaceNewerReadingTime() async {
+    func testMalformedQueueRejectsWritesAndRecoversAfterRepair() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let broken = Data("[{".utf8)
+        try broken.write(to: url)
+        let queue = MutationOutbox(fileURL: url)
+        let accepted = await queue.enqueue(.createList(title: "New"), ownerID: owner)
+        XCTAssertFalse(accepted)
+        let report = await queue.flush(ownerID: owner, sender: RecordingSender())
+        XCTAssertTrue(report.storageFailed)
+        XCTAssertEqual(try Data(contentsOf: url), broken)
+        try Data("[]".utf8).write(to: url)
+        let recovered = await queue.enqueue(.createList(title: "Recovered"), ownerID: owner)
+        XCTAssertTrue(recovered)
+    }
+
+    func testInterruptedHistoryClearIsCompletedBeforeReload() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("queue")
+        let queue = MutationOutbox(fileURL: url)
+        let other = UUID()
+        await queue.enqueue(position(page: 1), ownerID: owner)
+        await queue.enqueue(position(page: 2), ownerID: other)
+        await queue.enqueue(.createList(title: "Keep"), ownerID: owner, idempotencyKey: "keep-key")
+        let original = try Data(contentsOf: url)
+        try Data("[".utf8).write(to: url)
+        let cleared = await queue.clearPositions(ownerID: owner)
+        XCTAssertFalse(cleared)
+        try original.write(to: url)
+        let recovered = MutationOutbox(fileURL: url)
+        let entries = await recovered.entries()
+        XCTAssertEqual(entries.map(\.ownerID), [other, owner])
+        XCTAssertEqual(entries.last?.idempotencyKey, "keep-key")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.appendingPathExtension("clear").path))
+    }
+
+    func testFailedDeliveryCheckpointRetainsOriginalKey() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("queue")
+        let queue = MutationOutbox(fileURL: url)
+        await queue.enqueue(.createList(title: "First"), ownerID: owner, idempotencyKey: "first-key")
+        await queue.enqueue(.createList(title: "Next"), ownerID: owner)
+        let backup = root.appendingPathComponent("original")
+        try FileManager.default.moveItem(at: url, to: backup)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        let report = await queue.flush(ownerID: owner, sender: RecordingSender())
+        XCTAssertTrue(report.storageFailed)
+        XCTAssertEqual(report.remaining, 2)
+        let entries = await queue.entries()
+        XCTAssertEqual(entries.first?.idempotencyKey, "first-key")
+    }
+
+    func testLateSaveDoesNotReplaceNewerReadingTime() async {
         let queue = MutationOutbox(fileURL: nil)
         for page in [9, 2] {
             let update = ReadingPositionUpdate(positionType: "page", positionValue: String(page), progressPercent: nil, totalPages: nil)
@@ -20,7 +74,7 @@ final class MutationOutboxTests: XCTestCase {
         XCTAssertEqual(resumed?.positionValue, "9")
     }
 
-    func testSixthAuditCoalescingCannotHideHistoryRefusal() async {
+    func testCoalescingCannotHideHistoryRefusal() async {
         let queue = MutationOutbox(fileURL: nil)
         let replacement = position(page: 9)
         let sender = ReplacingSender(queue: queue, owner: owner, replacement: replacement)
@@ -48,7 +102,7 @@ final class MutationOutboxTests: XCTestCase {
         }
     }
 
-    func testAuditHistoryRefusalStopsQueuedPositionUploads() async throws {
+    func testHistoryRefusalStopsQueuedPositionUploads() async throws {
         let response = #"{"recorded":false,"position":null}"#
         let transport = OutboxTransport([(200, response), (204, "")])
         let client = BeryndaAPIClient(baseURL: URL(string: "https://berynda.org/api/v1/")!, transport: transport)
@@ -66,7 +120,7 @@ final class MutationOutboxTests: XCTestCase {
         XCTAssertEqual(report.remaining, 0)
     }
 
-    func testAuditTransientFailuresDoNotSilentlyLoseList() async {
+    func testTransientFailuresDoNotSilentlyLoseList() async {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
         let queue = MutationOutbox(fileURL: path)
@@ -97,7 +151,7 @@ final class MutationOutboxTests: XCTestCase {
         XCTAssertEqual(report.deliveredKeys, ["keep"])
     }
 
-    func testAuditRepeatedOfflineAddReconcilesChosenList() async throws {
+    func testRepeatedOfflineAddReconcilesChosenList() async throws {
         let list = UUID(), work = UUID()
         let item = #"{"id":"\#(UUID())","work":"\#(work)"}"#
         let existing = """
@@ -111,7 +165,7 @@ final class MutationOutboxTests: XCTestCase {
         XCTAssertEqual(requests.map(\.method), ["GET"])
     }
 
-    func testAuditPagePositionWithoutOptionalPageNumberIsRecognized() throws {
+    func testPagePositionWithoutOptionalPageNumberIsRecognized() throws {
         let response = """
         [{"id":"\(UUID())","title":"Books","citation_style":"apa","visibility":"private",
           "is_pinned":false,"work_count":1,"items":[{"id":"\(UUID())","work":"\(UUID())",
@@ -301,7 +355,7 @@ final class MutationOutboxTests: XCTestCase {
     func testQueuedBookmarkAlreadyPresentSkipsPost() async throws {
         let file = UUID()
         let response = """
-        [{"id":"\(UUID())","title":"List","citation_style":"apa",
+        [{"id":"\(UUID())","title":"Мій список","citation_style":"apa",
           "visibility":"private","is_pinned":false,"work_count":1,"items":[
           {"id":"\(UUID())","work":"\(UUID())","file":"\(file)","page_number":12}
         ]}]

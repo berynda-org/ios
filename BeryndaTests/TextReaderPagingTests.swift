@@ -132,6 +132,132 @@ final class TextReaderPagingTests: XCTestCase {
         XCTAssertEqual(model.bookmarkCharOffset, 16)
     }
 
+    func testRetryCannotReusePreviousDeliveryFormat() async throws {
+        let repo = TextPositionStub(body: "")
+        await repo.scan(failing: 7)
+        await repo.setPagePDF(true)
+        let (model, _) = try await makeModel(repository: repo)
+        await model.settle()
+        guard case .pdf? = model.content else { return XCTFail("Expected initial PDF") }
+        model.selectPage(7)
+        await model.settle()
+        guard case .failed = model.phase else { return XCTFail("Expected page 7 failure") }
+        await repo.setPagePDF(false)
+        await repo.scan(failing: nil)
+        await model.load()
+        await model.settle()
+        guard case .image? = model.content else { return XCTFail("Expected image on retry") }
+        model.selectPage(1)
+        await model.settle()
+        XCTAssertEqual(model.info?.rights.canDownloadPage, false)
+        guard case .image? = model.content else { return XCTFail("Reused old PDF under image delivery") }
+    }
+
+    func testFinalPageRemembersOnlyAnActualSpreadTurn() {
+        for total in 1...6 {
+            var spread = ReaderSpreadState()
+            spread.setEnabled(true)
+            let start = max(1, total - 2)
+            spread.turn(from: start, facingVisible: total > 1, to: total, total: total)
+            spread.restore(page: total, total: total)
+            XCTAssertEqual(spread.step(facingVisible: false), total > 2 ? 2 : 1)
+            spread.setEnabled(false)
+            XCTAssertEqual(spread.step(facingVisible: false), 1)
+            spread.setEnabled(true)
+            spread.turn(from: max(1, total - 1), facingVisible: total > 1, to: total, total: total)
+            XCTAssertEqual(spread.step(facingVisible: false), 1)
+        }
+    }
+
+    func testBackFromOddFinalPageReturnsToPreviousSpread() async throws {
+        let repo = TextPositionStub(body: "")
+        await repo.scan(failing: nil, count: 5)
+        let (model, _) = try await makeModel(repository: repo)
+        await model.setSpreadEnabled(true)
+        model.selectPage(3)
+        await model.settle()
+        XCTAssertEqual(model.pageStep, 2)
+        model.selectPage(model.currentPage + model.pageStep)
+        await model.settle()
+        XCTAssertEqual(model.currentPage, 5)
+        model.selectPage(model.currentPage - model.pageStep)
+        await model.settle()
+        XCTAssertEqual(model.currentPage, 3)
+        XCTAssertNotNil(model.facingContent)
+        model.selectPage(4)
+        await model.settle()
+        model.selectPage(5)
+        await model.settle()
+        XCTAssertEqual(model.pageStep, 1, "A direct jump did not advance by a spread")
+    }
+
+    func testRecoveryRestoresVisibleSpread() async throws {
+        let repo = TextPositionStub(body: "")
+        await repo.scan(failing: nil)
+        let (model, _) = try await makeModel(repository: repo)
+        await model.setSpreadEnabled(true)
+        XCTAssertNotNil(model.facingContent)
+        await model.releaseCachedPages()
+        await model.recoverIfNeeded()
+        XCTAssertNotNil(model.facingContent)
+        XCTAssertEqual(model.pageStep, 2)
+    }
+
+    func testLateFacingPageCannotUndoRotation() async throws {
+        let repo = TextPositionStub(body: "")
+        await repo.scan(failing: nil)
+        let (model, _) = try await makeModel(repository: repo)
+        await model.settle()
+        await model.releaseCachedPages()
+        await repo.holdFacingPage()
+        let landscape = Task { await model.setSpreadEnabled(true) }
+        try await repo.facing.waitForStart()
+        landscape.cancel()
+        await model.setSpreadEnabled(false)
+        await repo.finishFacingPage()
+        await landscape.value
+        XCTAssertFalse(model.isSpreadEnabled)
+        XCTAssertNil(model.facingContent)
+        XCTAssertEqual(model.pageStep, 1)
+    }
+
+    func testSpreadRetryShowsMatchingNeighbour() async throws {
+        let repo = TextPositionStub(body: "")
+        await repo.scan(failing: 7)
+        let (model, _) = try await makeModel(repository: repo)
+        await model.setSpreadEnabled(true)
+        model.selectPage(7)
+        await model.settle()
+        guard case .failed = model.phase else { return XCTFail("Expected failure") }
+        await repo.scan(failing: nil)
+        await model.load()
+        await model.setSpreadEnabled(true)
+        await model.settle()
+        XCTAssertEqual(model.currentPage, 7)
+        guard case let .image(right)? = model.facingContent else { return XCTFail("Missing facing page") }
+        XCTAssertEqual(right.first, 8)
+    }
+
+    func testRetryKeepsRequestedPage() async throws {
+        let repo = TextPositionStub(body: "")
+        await repo.scan(failing: 7)
+        let (model, store) = try await makeModel(repository: repo)
+        await model.flushPosition()
+        model.selectPage(7)
+        await model.flushPosition()
+        await model.settle()
+        guard case .failed = model.phase else { return XCTFail("Expected page failure") }
+        let beforeRetry = await store.position(for: fileID)
+        XCTAssertEqual(beforeRetry?.page, 1)
+        await repo.scan(failing: nil)
+        await model.load()
+        guard case .loaded = model.phase else { return XCTFail("Retry should load") }
+        XCTAssertEqual(model.currentPage, 7)
+        await model.flushPosition()
+        let afterRetry = await store.position(for: fileID)
+        XCTAssertEqual(afterRetry?.page, 7)
+    }
+
     func testReaderFlushAfterSignOutCannotRecreateLocalHistory() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
@@ -150,7 +276,7 @@ final class TextReaderPagingTests: XCTestCase {
         XCTAssertNil(restored?.charOffset)
     }
 
-    func testAuditCacheClearCannotRestoreFromOutbox() async throws {
+    func testCacheClearCannotRestoreFromOutbox() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let store = LocalReadingPositionStore(directory: directory)
@@ -176,7 +302,7 @@ final class TextReaderPagingTests: XCTestCase {
         XCTAssertEqual(model.textOffset, 10)
     }
 
-    func testAuditSessionChangeCannotStrandPublicReaderInLoading() async throws {
+    func testSessionChangeCannotStrandPublicReaderInLoading() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let store = LocalReadingPositionStore(directory: directory)
@@ -188,7 +314,7 @@ final class TextReaderPagingTests: XCTestCase {
         if case .loading = model.phase { XCTFail("load finished but still spinning") }
     }
 
-    func testSixthAuditOutOfOrderFailuresResumeLatestOffset() async throws {
+    func testOutOfOrderFailuresResumeLatestOffset() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let store = LocalReadingPositionStore(directory: directory)
@@ -205,11 +331,7 @@ final class TextReaderPagingTests: XCTestCase {
         model.applyTextLayout(TextPageMap(pageStarts: [0, 10, 70], textLength: 100))
         model.selectPage(2)
         let first = Task { await model.flushPosition() }
-        for _ in 0..<100 {
-            if await repo.waiting { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        guard await repo.waiting else { return XCTFail("First save missing") }
+        try await repo.firstSave.waitForStart()
         model.selectPage(3)
         await model.flushPosition()
         let current = await queue.resumePosition(ownerID: owner, fileID: fileID, remote: nil)
@@ -439,15 +561,25 @@ private struct PositionSave: Sendable {
 }
 
 private actor TextPositionStub: ReaderRepository {
+    private var failedPage: Int?
+    private var isScan = false
+    private var pagePDFEnabled = false
+    func setPagePDF(_ enabled: Bool) { pagePDFEnabled = enabled }
+    private var scanCount = 20
+    private var holdFacing = false
+    let facing = RequestGate()
+    func holdFacingPage() { holdFacing = true }
+    func finishFacingPage() { holdFacing = false; facing.release() }
+    func scan(failing: Int?, count: Int = 20) { isScan = true; failedPage = failing; scanCount = count }
+
     private let body: String
     private let pageOffsets: [Int]
     private let readingPosition: String
     private(set) var saves: [PositionSave] = []
-    private var gate: CheckedContinuation<Void, Never>?
+    let firstSave = RequestGate()
     private var failSaves = false
     func delayFirstFailure() { failSaves = true }
-    var waiting: Bool { gate != nil }
-    func releaseFailure() { gate?.resume(); gate = nil }
+    func releaseFailure() { firstSave.release() }
 
     init(body: String, pageOffsets: [Int] = [], readingPosition: String = "null") {
         self.body = body
@@ -462,14 +594,14 @@ private actor TextPositionStub: ReaderRepository {
           "edition_id": "33333333-3333-3333-3333-333333333333",
           "work_id": "11111111-1111-1111-1111-111111111111",
           "book": {"title": "Енеїда", "authors": []},
-          "mime_type": "text/plain",
-          "rendering_mode": "txt",
-          "page_delivery": "client_full",
-          "pages_extracted": false,
+          "mime_type": "\(isScan ? "application/pdf" : "text/plain")",
+          "rendering_mode": "\(isScan ? "pdf" : "txt")",
+          "page_delivery": "\(pagePDFEnabled ? "client_per_page" : (isScan ? "server_pages" : "client_full"))",
+          "pages_extracted": \(isScan),
           "split_pending": false,
           "split_failed": false,
           "has_toc": false,
-          "total_pages": null,
+          "total_pages": \(isScan ? String(scanCount) : "null"),
           "access_mode": "read_only",
           "download_allowed": false,
           "toc": [],
@@ -477,7 +609,7 @@ private actor TextPositionStub: ReaderRepository {
           "rights": {
             "can_read": true,
             "can_download_file": false,
-            "can_download_page": false,
+            "can_download_page": \(pagePDFEnabled),
             "can_copy_text": true,
             "can_print": false,
             "can_share": true,
@@ -496,8 +628,17 @@ private actor TextPositionStub: ReaderRepository {
 
     func epubDocument(fileID: UUID) async throws -> Data { throw StubError.unsupported }
     func fullDocument(fileID: UUID) async throws -> Data { throw StubError.unsupported }
-    func pagePDF(fileID: UUID, page: Int) async throws -> Data { throw StubError.unsupported }
-    func pageImage(fileID: UUID, page: Int, width: Int) async throws -> Data { throw StubError.unsupported }
+    func pagePDF(fileID: UUID, page: Int) async throws -> Data {
+        guard pagePDFEnabled else { throw StubError.unsupported }
+        if page == failedPage { throw APIError.transport }
+        return Data([UInt8(page)])
+    }
+    func pageImage(fileID: UUID, page: Int, width: Int) async throws -> Data {
+        guard isScan else { throw StubError.unsupported }
+        if holdFacing && page == 2 { await facing.pauseFirst() }
+        if page == failedPage { throw APIError.transport }
+        return Data([UInt8(page)])
+    }
 
     func savePosition(
         fileID: UUID,
@@ -507,7 +648,7 @@ private actor TextPositionStub: ReaderRepository {
         totalPages: Int?
     ) async throws -> Bool {
         if failSaves {
-            if gate == nil { await withCheckedContinuation { gate = $0 } }
+            await firstSave.pauseFirst()
             throw APIError.transport
         }
         saves.append(PositionSave(type: positionType, value: positionValue, progress: progressPercent, totalPages: totalPages))

@@ -291,7 +291,7 @@ private struct TopicPickerList: View {
                 BeryndaErrorState(title: "Не вдалося завантажити теми", message: message) {
                     Task { await model.load() }
                 }
-            case .loaded where model.topics.isEmpty:
+            case .loaded where model.topics.isEmpty && !model.hasNextPage:
                 BeryndaEmptyState(
                     title: "Тем не знайдено",
                     message: "Спробуйте інший запит.",
@@ -318,6 +318,10 @@ private struct TopicPickerList: View {
                     }
                     if model.isLoadingNextPage {
                         ProgressView().frame(maxWidth: .infinity)
+                    } else if model.hasNextPage {
+                        Button("Завантажити ще теми") {
+                            Task { await model.loadMore() }
+                        }
                     }
                 }
             }

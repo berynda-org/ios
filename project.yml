@@ -14,10 +14,10 @@ packages:
     path: BeryndaCore
   GoogleSignIn:
     url: https://github.com/google/GoogleSignIn-iOS.git
-    exactVersion: 9.2.0
+    exactVersion: 10.1.0
   Readium:
     url: https://github.com/readium/swift-toolkit.git
-    exactVersion: 3.11.0
+    exactVersion: 3.11.1
 
 settings:
   base:

@@ -1,6 +1,6 @@
 # Third-party notices
 
-## Readium Swift Toolkit 3.11.0
+## Readium Swift Toolkit 3.11.1
 
 Source: <https://github.com/readium/swift-toolkit>
 

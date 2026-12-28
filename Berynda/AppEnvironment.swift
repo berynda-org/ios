@@ -157,9 +157,7 @@ final class AppEnvironment: ObservableObject {
                 await account.loadProfile()
             }
             let owner = account.state == .authenticated ? account.profile?.id : nil
-            if let owner, account.profile?.readingHistoryEnabled == false {
-                await offline.outbox.clearPositions(ownerID: owner)
-                await localReadingPositions.clearAll()
+            if owner != nil, account.profile?.readingHistoryEnabled == false {
                 await recentlyViewed.clear()
             }
             await offline.sync(ownerID: owner)

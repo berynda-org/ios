@@ -36,8 +36,11 @@ struct CollectionSaveButton: View {
     var body: some View {
         Button {
             let saved = !isSaved
+            let session = account.sessionID
             Task {
+                guard session == account.sessionID else { return }
                 let result = await library.setCollectionSaved(collection, saved: saved)
+                guard session == account.sessionID else { return }
                 if result == .signInRequired {
                     environment.requireAuthentication(for: .saveCollection(collection))
                 } else {
