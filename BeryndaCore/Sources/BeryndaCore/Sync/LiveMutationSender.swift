@@ -40,6 +40,8 @@ public struct LiveMutationSender: MutationSending {
             } catch APIError.notFound {
             }
         case let .quickAdd(request):
+            let lists = try await library.bibliographyLists()
+            if request.isPresent(in: lists) { return .delivered }
             _ = try await library.quickAdd(request, idempotencyKey: idempotencyKey)
         }
         return .delivered

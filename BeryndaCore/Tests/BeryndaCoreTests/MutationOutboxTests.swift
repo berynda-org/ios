@@ -167,6 +167,23 @@ final class MutationOutboxTests: XCTestCase {
         XCTAssertEqual(body["client_updated_at"] as? String, ReadingPositionUpdate.timestamp(moment))
     }
 
+    func testQueuedBookmarkAlreadyPresentSkipsPost() async throws {
+        let file = UUID()
+        let response = """
+        [{"id":"\(UUID())","title":"List","citation_style":"apa",
+          "visibility":"private","is_pinned":false,"work_count":1,"items":[
+          {"id":"\(UUID())","work":"\(UUID())","file":"\(file)","page_number":12}
+        ]}]
+        """
+        let transport = OutboxTransport([(200, response)])
+        let client = BeryndaAPIClient(baseURL: URL(string: "https://berynda.org/api/v1/")!, transport: transport)
+        let request = QuickAddRequest(workID: nil, fileID: file, positionType: "page", positionValue: "12", pageNumber: 12)
+        let result = try await LiveMutationSender(client: client).deliver(.quickAdd(request), idempotencyKey: "bookmark")
+        XCTAssertEqual(result, .delivered)
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map(\.method), ["GET"])
+    }
+
     func testListMutationsCarryTheQueuedKey() async throws {
         let listID = UUID()
         let transport = OutboxTransport([(204, "")])

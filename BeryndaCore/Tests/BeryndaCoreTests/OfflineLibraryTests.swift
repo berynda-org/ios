@@ -5,6 +5,42 @@ import XCTest
 final class OfflineLibraryTests: XCTestCase {
     private let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
+
+
+    func testConcurrentDownloadsShareCapacity() async throws {
+        let info = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":30}"#)
+        let source = OfflineSourceStub(info: info)
+        let sample = try await OfflineLibrary(directory: temporaryDirectory()).save(fileID: fileID, from: source)
+        let cap = sample.byteCount + 3
+        let library = OfflineLibrary(directory: temporaryDirectory(), capacity: cap)
+        let concurrent = OfflineSourceStub(info: info, pairRequests: true)
+        async let first = try? library.save(fileID: fileID, from: concurrent)
+        async let second = try? library.save(fileID: UUID(), from: concurrent)
+        let copies = await [first, second].compactMap { $0 }
+        XCTAssertEqual(copies.count, 1)
+        let saved = try XCTUnwrap(copies.first)
+        let text = await library.text(fileID: saved.fileID)
+        XCTAssertNotNil(text)
+        let size = await library.totalBytes()
+        XCTAssertLessThanOrEqual(size, cap)
+    }
+
+    func testLiveRevocationPreventsOfflineReopen() async throws {
+        let library = OfflineLibrary(directory: temporaryDirectory())
+        let info = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":30}"#)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: info))
+        let live = OfflineAwareReaderRepository(live: OfflineSourceStub(info: try fixtureInfo()), library: library)
+        let current = try await live.info(fileID: fileID)
+        XCTAssertFalse(current.rights.canSaveOffline)
+        let copy = await library.copy(fileID: fileID)
+        XCTAssertNil(copy)
+        let offline = OfflineAwareReaderRepository(live: OfflineSourceStub(info: nil), library: library)
+        do {
+            _ = try await offline.info(fileID: fileID)
+            XCTFail("Revoked book reopened offline")
+        } catch APIError.transport {}
+    }
+
     func testReaderInfoDecodesOfflineRightsAndOlderServersSayNo() throws {
         let info = try readerInfo(mode: "pdf", delivery: "client_full", offline: #"{"kind":"pages","total_pages":3,"max_age_days":30}"#)
         XCTAssertTrue(info.rights.canSaveOffline)
@@ -256,7 +292,11 @@ private actor OfflineSourceStub: ReaderRepository {
     let infoValue: ReaderInfo?
     private(set) var pageRequests: [Int] = []
 
-    init(info: ReaderInfo?) {
+    private let pairRequests: Bool
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    init(info: ReaderInfo?, pairRequests: Bool = false) {
+        self.pairRequests = pairRequests
         infoValue = info
     }
 
@@ -266,7 +306,11 @@ private actor OfflineSourceStub: ReaderRepository {
     }
 
     func text(fileID: UUID) async throws -> TextReaderContent {
-        try JSONDecoder().decode(TextReaderContent.self, from: Data(#"{"body":"Тестовий текст","page_offsets":[]}"#.utf8))
+        if pairRequests {
+            if let waiter { waiter.resume() }
+            else { await withCheckedContinuation { waiter = $0 } }
+        }
+        return try JSONDecoder().decode(TextReaderContent.self, from: Data(#"{"body":"Тестовий текст","page_offsets":[]}"#.utf8))
     }
 
     func epubDocument(fileID: UUID) async throws -> Data { throw APIError.transport }

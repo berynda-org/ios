@@ -4,7 +4,16 @@ import Foundation
 
 @MainActor
 final class AccountViewModel: ObservableObject {
-    @Published private(set) var state: SessionState = .anonymous
+    @Published private(set) var state: SessionState = .anonymous {
+        didSet {
+            if oldValue == .authenticated && state != .authenticated {
+                sessionID = UUID()
+                isBusy = false
+                profile = nil
+            }
+        }
+    }
+    @Published private(set) var sessionID = UUID()
     @Published private(set) var profile: UserProfile?
     @Published private(set) var isBusy = false
     @Published var errorMessage: String?
@@ -45,13 +54,14 @@ final class AccountViewModel: ObservableObject {
     func restore() async {
         guard !didRestore else { return }
         didRestore = true
-        state = await session.state()
+        await syncSessionState()
         guard state == .authenticated else { return }
         await loadProfile()
     }
 
     func signIn(email: String, password: String) async -> Bool {
-        await perform {
+        guard !isBusy else { return false }
+        return await perform {
             let user = try await session.signIn(email: email, password: password)
             apply(profile: user)
             state = .authenticated
@@ -140,24 +150,34 @@ final class AccountViewModel: ObservableObject {
     }
 
     func loadProfile() async {
+        guard state == .authenticated, !isBusy else { return }
+        let requestSession = sessionID
         isBusy = true
         errorMessage = nil
-        defer { isBusy = false }
+        defer { if sessionID == requestSession { isBusy = false } }
         do {
             let loaded = try await repository.profile()
+            let current = await session.state()
+            guard requestSession == sessionID else { return }
+            guard current == .authenticated else {
+                state = current
+                return
+            }
             apply(profile: loaded)
-            state = .authenticated
         } catch {
             let current = await session.state()
+            guard requestSession == sessionID else { return }
             state = current
-            if current != .authenticated { profile = nil }
             errorMessage = error.localizedDescription
         }
     }
 
     func updateProfile(_ update: ProfileUpdate) async -> Bool {
         await perform {
-            profile = try await repository.updateProfile(update)
+            let requestSession = sessionID
+            let updated = try await repository.updateProfile(update)
+            guard requestSession == sessionID else { throw CancellationError() }
+            profile = updated
             state = .authenticated
             if update.privacySettings?["reading_history_enabled"] == false {
                 await clearLocalHistory()
@@ -166,6 +186,7 @@ final class AccountViewModel: ObservableObject {
     }
 
     func signOut() async {
+        state = .anonymous
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
@@ -174,8 +195,6 @@ final class AccountViewModel: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
         }
-        profile = nil
-        state = .anonymous
         await clearLocalHistory()
     }
 
@@ -202,7 +221,10 @@ final class AccountViewModel: ObservableObject {
     /// Re-reads the session after a call reported it expired, so the profile
     /// screen falls back to its signed-out state.
     func syncSessionState() async {
-        state = await session.state()
+        let requestSession = sessionID
+        let current = await session.state()
+        guard requestSession == sessionID else { return }
+        state = current
         if state != .authenticated { profile = nil }
     }
 
@@ -216,6 +238,10 @@ final class AccountViewModel: ObservableObject {
     }
 
     private func apply(profile loaded: UserProfile) {
+        if let previous = profile, previous.id != loaded.id {
+            sessionID = UUID()
+            isBusy = false
+        }
         profile = loaded
         UserDefaults.standard.set(loaded.uiLanguage, forKey: Self.interfaceLanguageKey)
     }

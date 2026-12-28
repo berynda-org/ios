@@ -11,6 +11,48 @@ final class ReaderBookmarkAuthTests: XCTestCase {
     // The one file the UI-test repository serves; see UITestRepository.
     private let readerFileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
+    func testRepeatedProfileLoadCannotRestoreAccountAfterSignOut() async throws {
+        try await finishDelayedProfile(afterSigningInAgain: false)
+    }
+
+    func testDelayedProfileCannotOverwriteANewSession() async throws {
+        try await finishDelayedProfile(afterSigningInAgain: true)
+    }
+
+    private func finishDelayedProfile(afterSigningInAgain signInAgain: Bool) async throws {
+        let auth = UITestAuthenticationService()
+        let session = SessionController(tokenStore: UITestTokenStore(), authentication: auth)
+        let owner = try await session.signIn(email: "reader@example.org", password: "password123")
+        let repository = UITestRepository()
+        let stale = UserProfile(id: owner.id, email: owner.email, displayName: "Previous session")
+        let profiles = DelayedProfile(user: stale)
+        let environment = AppEnvironment(catalogRepository: repository, readerRepository: repository, session: session,
+            authentication: auth, accountRepository: profiles, libraryRepository: repository,
+            feedbackRepository: UITestFeedbackRepository())
+        let restoring = Task { await environment.account.restore() }
+        for _ in 0..<200 {
+            if await profiles.waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        guard await profiles.waiting else { return XCTFail("No pending profile load") }
+        await environment.account.loadProfile()
+        XCTAssertTrue(environment.account.isBusy)
+        XCTAssertNil(environment.account.profile)
+        await environment.account.signOut()
+        if signInAgain {
+            let signedIn = await environment.account.signIn(email: "reader@example.org", password: "password123")
+            XCTAssertTrue(signedIn)
+        }
+        let expected = environment.account.profile
+        XCTAssertNotEqual(expected, stale)
+        await profiles.resume()
+        await restoring.value
+        let actual = await session.state()
+        XCTAssertEqual(actual, signInAgain ? .authenticated : .anonymous)
+        XCTAssertEqual(environment.account.state, actual)
+        XCTAssertEqual(environment.account.profile, expected)
+    }
+
     func testDeferredEPUBBookmarkKeepsChapterAndHasNoPage() async throws {
         let environment = AppEnvironment.uiTesting()
         let locator = ReadingLocator(href: "chapter2.xhtml", progression: 0.4)
@@ -119,6 +161,7 @@ private actor DelayedProfile: AccountRepository {
     init(user: UserProfile) { self.user = user }
     var waiting: Bool { continuation != nil }
     func profile() async throws -> UserProfile {
+        if waiting { return user }
         await withCheckedContinuation { continuation = $0 }
         return user
     }

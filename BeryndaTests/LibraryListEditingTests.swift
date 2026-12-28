@@ -16,6 +16,32 @@ final class LibraryListEditingTests: XCTestCase {
     private let forestSongID = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
     private let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
+    func testSignOutDropsPrivateListTitlesImmediately() async throws {
+        let repository = ListEditingRepositoryStub(lists: [ListFixture(id: listID, title: "Private A", items: [])])
+        let library = await makeLibraryModel(repository: repository)
+        await library.load()
+        XCTAssertEqual(library.lists.count, 1)
+        await library.accountForObservation.signOut()
+        XCTAssertTrue(library.lists.isEmpty)
+        guard case .signedOut = library.state else { return XCTFail("Private snapshot retained") }
+    }
+
+    func testDelayedLibraryResultIsDiscardedAcrossSignOutAndSignIn() async throws {
+        let repository = ListEditingRepositoryStub(lists: [ListFixture(id: listID, title: "Private A", items: [])])
+        let library = await makeLibraryModel(repository: repository)
+        await repository.holdNextListsFetch()
+        let loading = Task { await library.load() }
+        await repository.waitUntilListsFetchIsHeld()
+        let account = library.accountForObservation
+        await account.signOut()
+        let signedIn = await account.signIn(email: "reader@example.org", password: "password123")
+        XCTAssertTrue(signedIn)
+        await repository.releaseHeldListsFetch()
+        await loading.value
+        XCTAssertTrue(library.lists.isEmpty)
+        guard case .signedOut = library.state else { return XCTFail("Accepted an earlier session's lists") }
+    }
+
     func testAddingAWorkFilesItIntoTheChosenListOnly() async throws {
         let repository = ListEditingRepositoryStub(lists: [
             ListFixture(id: listID, title: "Курсова", items: []),

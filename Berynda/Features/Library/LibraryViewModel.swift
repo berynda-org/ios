@@ -39,6 +39,7 @@ final class LibraryViewModel: ObservableObject {
     private let repository: any LibraryRepository
     private let account: AccountViewModel
     private let offline: OfflineSync?
+    private var subscriptions = Set<AnyCancellable>()
     var accountForObservation: AccountViewModel { account }
     /// Shared with the reader, which queues positions the same way.
     var offlineSync: OfflineSync? { offline }
@@ -47,6 +48,9 @@ final class LibraryViewModel: ObservableObject {
         self.repository = repository
         self.account = account
         self.offline = offline
+        account.$sessionID.dropFirst().sink { [weak self] _ in
+            self?.state = .signedOut
+        }.store(in: &subscriptions)
     }
 
     /// A change that failed only for want of a connection is queued for the
@@ -75,10 +79,12 @@ final class LibraryViewModel: ObservableObject {
         await load(keepingSnapshot: true)
     }
 
-    private func load(keepingSnapshot: Bool) async {
+    @discardableResult
+    private func load(keepingSnapshot: Bool) async -> Error? {
+        let session = account.sessionID
         guard account.state == .authenticated else {
             state = .signedOut
-            return
+            return nil
         }
         if keepingSnapshot, case .loaded = state {
             // Left on screen until the fresh snapshot replaces it.
@@ -90,15 +96,19 @@ final class LibraryViewModel: ObservableObject {
             async let lists = repository.bibliographyLists()
             async let saved = repository.savedCollections()
             let values = try await (recent, lists, saved)
+            guard session == account.sessionID, account.state == .authenticated else { return nil }
             state = .loaded(
                 continueReading: values.0,
                 lists: values.1,
                 savedCollections: values.2
             )
+            return nil
         } catch is CancellationError {
-            return
+            return nil
         } catch {
+            guard session == account.sessionID, account.state == .authenticated else { return nil }
             state = .failed(error.localizedDescription)
+            return error
         }
     }
 
@@ -190,18 +200,6 @@ final class LibraryViewModel: ObservableObject {
         guard !isMutating else { return .inProgress }
         isMutating = true
         defer { isMutating = false }
-        if case .loaded = state {
-            // The current snapshot can be used for duplicate detection.
-        } else {
-            await load()
-            guard case .loaded = state else {
-                if case let .failed(message) = state { return .failed(message) }
-                return .failed(L("Не вдалося перевірити бібліотечний список."))
-            }
-        }
-        if isDuplicate(workID: workID, fileID: fileID, page: page, charOffset: charOffset, locator: locator) {
-            return .alreadySaved
-        }
         let position: (type: String, value: String)? = if let locator, let value = locator.encoded() {
             (type: "locator", value: value)
         } else if let charOffset {
@@ -213,6 +211,28 @@ final class LibraryViewModel: ObservableObject {
         }
         let key = IdempotencyKey.make()
         let owner = account.profile?.id
+        let request = QuickAddRequest(
+            workID: workID,
+            fileID: fileID,
+            positionType: position?.type,
+            positionValue: position?.value,
+            pageNumber: page
+        )
+        let session = account.sessionID
+        if case .loaded = state {
+            // The current snapshot can be used for duplicate detection.
+        } else {
+            let error = await load(keepingSnapshot: false)
+            guard session == account.sessionID else { return .signInRequired }
+            guard case .loaded = state else {
+                if let error, let queued = await queueIfOffline(error, key: key, owner: owner, .quickAdd(request)) {
+                    return queued
+                }
+                if case let .failed(message) = state { return .failed(message) }
+                return .failed(L("Не вдалося перевірити бібліотечний список."))
+            }
+        }
+        if request.isPresent(in: lists) { return .alreadySaved }
         do {
             _ = try await repository.keyed(key).quickAdd(
                 workID: workID,
@@ -224,13 +244,6 @@ final class LibraryViewModel: ObservableObject {
             await reload()
             return .saved
         } catch {
-            let request = QuickAddRequest(
-                workID: workID,
-                fileID: fileID,
-                positionType: position?.type,
-                positionValue: position?.value,
-                pageNumber: page
-            )
             if let queued = await queueIfOffline(error, key: key, owner: owner, .quickAdd(request)) { return queued }
             return .failed(error.localizedDescription)
         }
@@ -238,7 +251,7 @@ final class LibraryViewModel: ObservableObject {
 
     /// The reader's own lists from the loaded snapshot; empty until it loads.
     var lists: [BibliographyList] {
-        guard case let .loaded(_, lists, _) = state else { return [] }
+        guard account.state == .authenticated, case let .loaded(_, lists, _) = state else { return [] }
         return lists
     }
 
@@ -338,6 +351,16 @@ final class LibraryViewModel: ObservableObject {
         defer { isMutating = false }
         let key = IdempotencyKey.make()
         let owner = account.profile?.id
+        let session = account.sessionID
+        if let offline, let owner, await offline.outbox.hasPendingRename(ownerID: owner, listID: id) {
+            guard session == account.sessionID else { return .signInRequired }
+            guard await offline.enqueue(.renameList(id: id, title: clean), ownerID: owner, key: key) else {
+                return .failed(CocoaError(.fileWriteUnknown).localizedDescription)
+            }
+            if session == account.sessionID { await offline.sync(ownerID: owner) }
+            return .queued
+        }
+        guard session == account.sessionID else { return .signInRequired }
         do {
             _ = try await repository.keyed(key).renameList(id: id, title: clean)
             await reload()
@@ -379,25 +402,6 @@ final class LibraryViewModel: ObservableObject {
         } catch {
             if let queued = await queueIfOffline(error, key: key, owner: owner, .removeItem(listID: listID, itemID: itemID)) { return queued }
             return .failed(error.localizedDescription)
-        }
-    }
-
-    private func isDuplicate(workID: UUID?, fileID: UUID?, page: Int?, charOffset: Int?, locator: ReadingLocator?) -> Bool {
-        guard case let .loaded(_, lists, _) = state else { return false }
-        return lists.flatMap(\.items).contains { item in
-            if let fileID, item.file == fileID {
-                // A text bookmark is the same place only at the same offset:
-                // its page number differs from screen to screen.
-                if let locator {
-                    return item.positionType == "locator" && item.positionValue.flatMap(ReadingLocator.linkValue) == locator
-                }
-                if let charOffset {
-                    return item.positionType == "char" && item.positionValue == String(charOffset)
-                }
-                return page == nil || item.pageNumber == page
-            }
-            if let workID { return item.work == workID && item.file == nil }
-            return false
         }
     }
 }

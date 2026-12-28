@@ -138,6 +138,7 @@ public actor OfflineLibrary {
     private var manifests: [UUID: OfflineCopy] = [:]
     private var didLoad = false
     private var saving: Set<UUID> = []
+    private var invalidated: Set<UUID> = []
 
     public init(
         directory: URL,
@@ -193,19 +194,28 @@ public actor OfflineLibrary {
         loadIfNeeded()
         guard !saving.contains(fileID) else { throw OfflineSaveError.inProgress }
         saving.insert(fileID)
-        defer { saving.remove(fileID) }
+        defer {
+            saving.remove(fileID)
+            invalidated.remove(fileID)
+        }
 
         func revision() async throws -> String? {
             guard let checker else { return nil }
             let statuses = try await checker.offlineStatus(fileIDs: [fileID])
             guard let status = statuses.first(where: { UUID(uuidString: $0.id) == fileID }),
-                  status.canRead, status.canSaveOffline else { throw OfflineSaveError.notAllowed }
+                  status.canRead, status.canSaveOffline else {
+                remove(fileID: fileID)
+                throw OfflineSaveError.notAllowed
+            }
             guard let value = status.updatedAt else { throw OfflineSaveError.notReady }
             return value
         }
         let version = try await revision()
         let info = try await source.info(fileID: fileID)
-        guard info.rights.canRead, info.rights.canSaveOffline else { throw OfflineSaveError.notAllowed }
+        guard info.rights.canRead, info.rights.canSaveOffline else {
+            remove(fileID: fileID)
+            throw OfflineSaveError.notAllowed
+        }
         guard let policy = info.offline else { throw OfflineSaveError.notReady }
 
         let staging = directory.appendingPathComponent(".\(fileID.uuidString.lowercased()).partial", isDirectory: true)
@@ -214,7 +224,10 @@ public actor OfflineLibrary {
         var keepStaging = false
         defer { if !keepStaging { try? FileManager.default.removeItem(at: staging) } }
 
-        let budget = capacity - (totalBytes() - (manifests[fileID]?.byteCount ?? 0))
+        func availableBytes() -> Int64 {
+            capacity - (totalBytes() - (manifests[fileID]?.byteCount ?? 0))
+        }
+        let budget = availableBytes()
         var bytes: Int64 = 0
         func store(_ data: Data, as name: String) throws {
             bytes += Int64(data.count)
@@ -256,6 +269,9 @@ public actor OfflineLibrary {
         try Task.checkCancellation()
         let infoData = try Self.publicInfo(JSONEncoder().encode(info))
         try store(infoData, as: "info.json")
+        // Another save or a rights change could have completed during any await.
+        guard !invalidated.contains(fileID) else { throw OfflineSaveError.notAllowed }
+        guard bytes <= availableBytes() else { throw OfflineSaveError.storageFull }
         let moment = now()
         let copy = OfflineCopy(
             fileID: fileID,
@@ -288,12 +304,14 @@ public actor OfflineLibrary {
     }
 
     public func remove(fileID: UUID) {
+        if saving.contains(fileID) { invalidated.insert(fileID) }
         loadIfNeeded()
         try? FileManager.default.removeItem(at: folder(for: fileID))
         manifests[fileID] = nil
     }
 
     public func removeAll() {
+        invalidated.formUnion(saving)
         try? FileManager.default.removeItem(at: directory)
         manifests.removeAll()
     }
@@ -461,9 +479,18 @@ public struct OfflineAwareReaderRepository: ReaderRepository {
             // Online, the live record wins: it carries the latest position
             // and rights. Saved pages and content are still used below.
             let info = try await live.info(fileID: fileID)
-            await library.noteOpened(fileID: fileID)
+            if info.rights.canRead && info.rights.canSaveOffline {
+                await library.noteOpened(fileID: fileID)
+            } else {
+                await library.remove(fileID: fileID)
+            }
             return info
         } catch {
+            switch error {
+            case APIError.forbidden, APIError.notFound:
+                await library.remove(fileID: fileID)
+            default: break
+            }
             guard MutationOutbox.isTransient(error), let stored = await library.readerInfo(fileID: fileID) else {
                 throw error
             }

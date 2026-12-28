@@ -37,6 +37,24 @@ public struct QuickAddRequest: Codable, Sendable, Equatable {
         self.positionValue = positionValue
         self.pageNumber = pageNumber
     }
+
+    public func isPresent(in lists: [BibliographyList]) -> Bool {
+        lists.lazy.flatMap(\.items).contains { item in
+            guard let fileID else {
+                return workID == item.work && item.file == nil
+            }
+            guard item.file == fileID else { return false }
+            switch positionType {
+            case "locator":
+                guard let target = positionValue.flatMap(ReadingLocator.linkValue) else { return false }
+                return item.positionType == "locator" && item.positionValue.flatMap(ReadingLocator.linkValue) == target
+            case "char":
+                return item.positionType == "char" && item.positionValue == positionValue
+            default:
+                return pageNumber == nil || item.pageNumber == pageNumber
+            }
+        }
+    }
 }
 
 /// A write the device owes the server.
@@ -50,6 +68,11 @@ public enum PendingMutation: Codable, Sendable, Equatable {
     case addWork(listID: UUID, workID: UUID)
     case removeItem(listID: UUID, itemID: UUID)
     case quickAdd(QuickAddRequest)
+
+    var renamedListID: UUID? {
+        if case let .renameList(id, _) = self { return id }
+        return nil
+    }
 
     var positionFileID: UUID? {
         if case let .readingPosition(fileID, _, _) = self { return fileID }
@@ -131,6 +154,12 @@ public actor MutationOutbox {
         return queue
     }
 
+    /// Keep a newer rename behind any in-flight delivery of the old one.
+    public func hasPendingRename(ownerID: UUID, listID: UUID) -> Bool {
+        loadIfNeeded()
+        return queue.contains { $0.ownerID == ownerID && $0.mutation.renamedListID == listID }
+    }
+
     @discardableResult
     public func enqueue(
         _ mutation: PendingMutation,
@@ -142,6 +171,9 @@ public actor MutationOutbox {
         let previous = queue
         if let fileID = mutation.positionFileID {
             queue.removeAll { $0.ownerID == ownerID && $0.mutation.positionFileID == fileID }
+        }
+        if let id = mutation.renamedListID {
+            queue.removeAll { $0.ownerID == ownerID && $0.mutation.renamedListID == id }
         }
         queue.append(OutboxEntry(
             id: UUID(),

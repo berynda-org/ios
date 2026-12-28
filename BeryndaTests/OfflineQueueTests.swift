@@ -12,6 +12,34 @@ import BeryndaCore
 final class OfflineQueueTests: XCTestCase {
     private static let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
+
+    func testOfflineBookmarkQueuesWithoutLibrarySnapshot() async throws {
+        let f = try await makeFixture()
+        let library = LibraryViewModel(repository: UnreachableLibrary(), account: f.account, offline: f.offline)
+        let result = await library.quickAdd(fileID: Self.fileID, page: 12)
+        let pending = await f.outbox.entries()
+        XCTAssertEqual(result, .queued)
+        XCTAssertEqual(pending.map(\.mutation), [.quickAdd(QuickAddRequest(
+            workID: nil, fileID: Self.fileID, positionType: "page", positionValue: "12", pageNumber: 12
+        ))])
+        XCTAssertEqual(pending.first?.ownerID, f.account.profile?.id)
+        XCTAssertFalse(pending.first?.idempotencyKey.isEmpty ?? true)
+    }
+
+    func testNewRenameReplacesOnlyTheSameOwnersPendingTitle() async throws {
+        let fixture = try await makeFixture()
+        let owner = try XCTUnwrap(fixture.account.profile?.id)
+        let library = LibraryViewModel(repository: UnreachableLibrary(), account: fixture.account, offline: fixture.offline)
+        let id = UUID()
+        await fixture.outbox.enqueue(.renameList(id: id, title: "Other"), ownerID: UUID())
+        await fixture.outbox.enqueue(.renameList(id: id, title: "Older"), ownerID: owner)
+        let result = await library.renameList(id: id, title: "Newer")
+        XCTAssertEqual(result, .queued)
+        let entries = await fixture.outbox.entries()
+        XCTAssertEqual(entries.map(\.mutation), [.renameList(id: id, title: "Other"), .renameList(id: id, title: "Newer")])
+        XCTAssertEqual(entries.last?.ownerID, owner)
+    }
+
     func testAListChangeMadeOfflineIsQueuedForTheAccount() async throws {
         let fixture = try await makeFixture()
         let library = LibraryViewModel(repository: UnreachableLibrary(), account: fixture.account, offline: fixture.offline)
