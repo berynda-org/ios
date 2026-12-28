@@ -13,11 +13,16 @@ final class OfflineSync: ObservableObject {
     @Published private(set) var downloads: [UUID: Double] = [:]
     @Published var saveError: String?
     @Published private(set) var pausedOwner: UUID?
+    @Published private(set) var rejectedLists: [String] = []
 
     func refreshPaused() async {
-        guard let owner = account.profile?.id else { pausedOwner = nil; return }
+        guard let owner = account.profile?.id else { pausedOwner = nil; rejectedLists = []; return }
         let paused = await outbox.hasPausedEdits(ownerID: owner)
-        if account.profile?.id == owner { pausedOwner = paused ? owner : nil }
+        let rejected = await outbox.rejectedListTitles(ownerID: owner)
+        if account.profile?.id == owner {
+            rejectedLists = rejected
+            pausedOwner = paused ? owner : nil
+        }
     }
 
     func resolvePaused(retry: Bool) async {
@@ -129,6 +134,7 @@ final class OfflineSync: ObservableObject {
     /// Nothing queued may outlive the account that queued it.
     func forgetQueuedWrites() async {
         pausedOwner = nil
+        rejectedLists = []
         await outbox.clear()
     }
 

@@ -1,6 +1,17 @@
 {
   "sourceLanguage": "uk",
   "strings": {
+    "Не вдалося створити список «%@».": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not create list “%@”."
+          }
+        }
+      }
+    },
     "Відкинути зміни, які не вдалося синхронізувати?": {
       "extractionState": "manual",
       "localizations": {

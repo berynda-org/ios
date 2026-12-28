@@ -188,6 +188,40 @@ final class TextReaderPagingTests: XCTestCase {
         if case .loading = model.phase { XCTFail("load finished but still spinning") }
     }
 
+    func testSixthAuditOutOfOrderFailuresResumeLatestOffset() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalReadingPositionStore(directory: directory)
+        let account = try await signedInAccount(store: store, directory: directory)
+        let owner = try XCTUnwrap(account.model.profile?.id)
+        let repo = TextPositionStub(body: String(repeating: "a", count: 100))
+        await repo.delayFirstFailure()
+        let queue = MutationOutbox(fileURL: nil)
+        let offline = OfflineSync(outbox: queue, library: OfflineLibrary(directory: directory), sender: nil,
+            statusChecker: nil, source: repo, localPositions: store, account: account.model)
+        let model = ReaderViewModel(fileID: fileID, repository: repo, session: account.session,
+            account: account.model, localPositions: store, offline: offline)
+        await model.load()
+        model.applyTextLayout(TextPageMap(pageStarts: [0, 10, 70], textLength: 100))
+        model.selectPage(2)
+        let first = Task { await model.flushPosition() }
+        for _ in 0..<100 {
+            if await repo.waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        guard await repo.waiting else { return XCTFail("First save missing") }
+        model.selectPage(3)
+        await model.flushPosition()
+        let current = await queue.resumePosition(ownerID: owner, fileID: fileID, remote: nil)
+        XCTAssertEqual(current?.positionValue, "70")
+        await repo.releaseFailure()
+        await first.value
+        let reopened = ReaderViewModel(fileID: fileID, repository: repo, session: account.session,
+            account: account.model, localPositions: store, offline: offline)
+        await reopened.load()
+        XCTAssertEqual(reopened.textOffset, 70)
+    }
+
     func testResumeHonorsUnsentPositionBeforeRemote() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
@@ -409,6 +443,11 @@ private actor TextPositionStub: ReaderRepository {
     private let pageOffsets: [Int]
     private let readingPosition: String
     private(set) var saves: [PositionSave] = []
+    private var gate: CheckedContinuation<Void, Never>?
+    private var failSaves = false
+    func delayFirstFailure() { failSaves = true }
+    var waiting: Bool { gate != nil }
+    func releaseFailure() { gate?.resume(); gate = nil }
 
     init(body: String, pageOffsets: [Int] = [], readingPosition: String = "null") {
         self.body = body
@@ -467,6 +506,10 @@ private actor TextPositionStub: ReaderRepository {
         progressPercent: Int?,
         totalPages: Int?
     ) async throws -> Bool {
+        if failSaves {
+            if gate == nil { await withCheckedContinuation { gate = $0 } }
+            throw APIError.transport
+        }
         saves.append(PositionSave(type: positionType, value: positionValue, progress: progressPercent, totalPages: totalPages))
         return true
     }

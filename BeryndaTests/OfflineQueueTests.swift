@@ -13,6 +13,23 @@ final class OfflineQueueTests: XCTestCase {
     private static let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
 
+    func testSixthAuditRefusedListDoesNotLookSuccessfullySynced() async throws {
+        let f = try await makeFixture(sender: RejectingSender())
+        let owner = try XCTUnwrap(f.account.profile?.id)
+        await f.outbox.enqueue(.createList(title: "Draft"), ownerID: owner)
+        let report = await f.offline.sync(ownerID: owner)
+        XCTAssertEqual(report?.dropped, 1)
+        let kept = await f.outbox.entries()
+        XCTAssertEqual(kept.count, 1)
+        XCTAssertEqual(f.offline.pausedOwner, owner)
+        XCTAssertEqual(f.offline.rejectedLists, ["Draft"])
+        let second = await f.offline.sync(ownerID: owner)
+        XCTAssertEqual(second?.dropped, 0)
+        await f.offline.resolvePaused(retry: false)
+        XCTAssertNil(f.offline.pausedOwner)
+        XCTAssertTrue(f.offline.rejectedLists.isEmpty)
+    }
+
     func testCompactEPUBBookmarkFitsWithoutEscapedSlashes() async throws {
         let f = try await makeFixture()
         let library = LibraryViewModel(repository: UnreachableLibrary(), account: f.account, offline: f.offline)

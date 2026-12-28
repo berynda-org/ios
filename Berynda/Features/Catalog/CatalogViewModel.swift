@@ -38,6 +38,15 @@ final class CatalogViewModel: ObservableObject {
     private var currentPage = 0
     private var hasNextPage = false
     private var loadGeneration = 0
+    private var historyGeneration = 0
+
+    func historyCleared(generation: Int) {
+        guard generation > historyGeneration else { return }
+        historyGeneration = generation
+        if case .offlineFallback = state {
+            state = .failed(APIError.transport.localizedDescription)
+        }
+    }
     private var refreshing = false
     private var facetsKey: FacetsKey?
 
@@ -112,10 +121,13 @@ final class CatalogViewModel: ObservableObject {
             // not be papered over with a list of things the reader happened to
             // open before.
             if case .transport = error as? APIError ?? .invalidResponse,
-               let recent = await recentlyViewed?.recent(),
-               !recent.isEmpty {
-                state = .offlineFallback(recent)
-                return
+               let (version, recent) = await recentlyViewed?.fallback(for: self) {
+                guard generation == loadGeneration else { return }
+                if version >= historyGeneration, !recent.isEmpty {
+                    historyGeneration = version
+                    state = .offlineFallback(recent)
+                    return
+                }
             }
             state = .failed(error.localizedDescription)
         }

@@ -9,6 +9,45 @@ final class MutationOutboxTests: XCTestCase {
     private let owner = UUID(uuidString: "99999999-9999-9999-9999-999999999999")!
     private let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
+    func testSixthAuditLateSaveDoesNotReplaceNewerReadingTime() async {
+        let queue = MutationOutbox(fileURL: nil)
+        for page in [9, 2] {
+            let update = ReadingPositionUpdate(positionType: "page", positionValue: String(page), progressPercent: nil, totalPages: nil)
+            await queue.enqueue(.readingPosition(fileID: fileID, update: update,
+                clientUpdatedAt: Date(timeIntervalSince1970: Double(page))), ownerID: owner)
+        }
+        let resumed = await queue.resumePosition(ownerID: owner, fileID: fileID, remote: nil)
+        XCTAssertEqual(resumed?.positionValue, "9")
+    }
+
+    func testSixthAuditCoalescingCannotHideHistoryRefusal() async {
+        let queue = MutationOutbox(fileURL: nil)
+        let replacement = position(page: 9)
+        let sender = ReplacingSender(queue: queue, owner: owner, replacement: replacement)
+        await queue.enqueue(position(page: 1), ownerID: owner)
+        let result = await queue.flush(ownerID: owner, sender: sender)
+        let calls = await sender.calls
+        XCTAssertEqual(calls, 1)
+        XCTAssertTrue(result.historyDisabled)
+    }
+
+    private actor ReplacingSender: MutationSending {
+        let queue: MutationOutbox
+        let owner: UUID
+        let replacement: PendingMutation
+        private(set) var calls = 0
+        init(queue: MutationOutbox, owner: UUID, replacement: PendingMutation) {
+            self.queue = queue
+            self.owner = owner
+            self.replacement = replacement
+        }
+        func deliver(_ mutation: PendingMutation, idempotencyKey: String) async throws -> OutboxDelivery {
+            calls += 1
+            if calls == 1 { await queue.enqueue(replacement, ownerID: owner) }
+            return .historyDisabled
+        }
+    }
+
     func testAuditHistoryRefusalStopsQueuedPositionUploads() async throws {
         let response = #"{"recorded":false,"position":null}"#
         let transport = OutboxTransport([(200, response), (204, "")])

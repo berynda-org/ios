@@ -22,6 +22,9 @@ private struct PausedEditsView: View {
         VStack {
             if sync.pausedOwner == owner {
                 Text("Не вдалося синхронізувати деякі зміни.")
+                ForEach(Array(sync.rejectedLists.enumerated()), id: \.offset) { _, title in
+                    Text("Не вдалося створити список «\(title)».")
+                }
                 HStack {
                     Button("Повторити") { resolve(true) }
                     Button("Відкинути", role: .destructive) { confirmDiscard = true }

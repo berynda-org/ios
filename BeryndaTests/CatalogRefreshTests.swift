@@ -8,6 +8,25 @@ import XCTest
 /// stayed pinned under the reading switch.
 @MainActor
 final class CatalogRefreshTests: XCTestCase {
+    func testSixthAuditClearedHistoryLeavesNoOfflineCatalogRows() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let recent = RecentlyViewedStore(directory: directory)
+        let repo = RefreshStub()
+        let page = try await repo.works(search: nil, page: 1)
+        await recent.record(try XCTUnwrap(page.results.first))
+        let model = CatalogViewModel(repository: repo, recentlyViewed: recent)
+        await repo.goOffline()
+        await model.load()
+        guard case .offlineFallback = model.state else { return XCTFail("Expected initial history") }
+        let storage = LocalStorageSummary(readingPositions: LocalReadingPositionStore(directory: directory),
+            recentlyViewed: recent, readerTemporaryDirectory: directory.appendingPathComponent("tmp"))
+        _ = await storage.clearCaches()
+        let disk = await recent.recent()
+        XCTAssertTrue(disk.isEmpty)
+        if case let .offlineFallback(rows) = model.state { XCTAssertTrue(rows.isEmpty) }
+    }
+
     func testReopenedYearIgnoresEarlierFailure() async throws {
         let repo = RefreshStub()
         let model = PeriodicalViewModel(identifier: "paper", name: "Paper", repository: repo)
@@ -146,6 +165,8 @@ private actor RefreshStub: CatalogRepository {
         case topics
     }
 
+    private var offline = false
+    func goOffline() { offline = true }
     private var paging = false
     private var pageGate: CheckedContinuation<Void, Never>?
     private var released = false
@@ -196,6 +217,7 @@ private actor RefreshStub: CatalogRepository {
     }
 
     func works(search: String?, page: Int) async throws -> PaginatedResponse<WorkSummary> {
+        if offline { throw APIError.transport }
         if paging && page == 2 && !released {
             await withCheckedContinuation { pageGate = $0 }
         }

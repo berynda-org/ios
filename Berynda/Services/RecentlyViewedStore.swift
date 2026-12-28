@@ -34,6 +34,18 @@ struct RecentlyViewedWork: Codable, Sendable, Equatable, Identifiable {
 /// position does: when the reader has turned history off, nothing is written
 /// and anything already stored is dropped.
 actor RecentlyViewedStore {
+    private struct Observer {
+        weak var catalog: CatalogViewModel?
+    }
+    private var observers: [ObjectIdentifier: Observer] = [:]
+    private var generation = 0
+
+    func fallback(for catalog: CatalogViewModel) -> (Int, [RecentlyViewedWork]) {
+        observers = observers.filter { $0.value.catalog != nil }
+        observers[ObjectIdentifier(catalog)] = Observer(catalog: catalog)
+        return (generation, recent())
+    }
+
     /// Where the history lives, so `LocalStorageSummary` can size the file
     /// without duplicating the name. `nil` when no support directory exists.
     nonisolated let fileURL: URL?
@@ -88,9 +100,13 @@ actor RecentlyViewedStore {
         write(Array(updated.prefix(limit)))
     }
 
-    func clear() {
-        guard let fileURL else { return }
-        try? fileManager.removeItem(at: fileURL)
+    func clear() async {
+        if let fileURL { try? fileManager.removeItem(at: fileURL) }
+        generation += 1
+        let cleared = generation
+        let catalogs = observers.values.compactMap { $0.catalog }
+        observers.removeAll()
+        for catalog in catalogs { await catalog.historyCleared(generation: cleared) }
     }
 
     private func records() -> [RecentlyViewedWork] {

@@ -5,6 +5,72 @@ import XCTest
 final class OfflineLibraryTests: XCTestCase {
     private let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
+    func testSixthAuditShorterRetentionAppliesAfterOnlineOpen() async throws {
+        let clock = TestClock(Date())
+        let directory = temporaryDirectory()
+        let library = OfflineLibrary(directory: directory, now: { clock.now })
+        let original = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":30}"#)
+        let updated = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":1}"#)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: original))
+        let repo = OfflineAwareReaderRepository(live: OfflineSourceStub(info: updated), library: library)
+        _ = try await repo.info(fileID: fileID)
+        clock.advance(days: 2)
+        let reopened = OfflineLibrary(directory: directory, now: { clock.now })
+        let retained = await reopened.text(fileID: fileID)
+        XCTAssertNil(retained)
+    }
+
+    func testSixthAuditMissingContentCannotStayReady() async throws {
+        let directory = temporaryDirectory()
+        let library = OfflineLibrary(directory: directory)
+        let info = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":30}"#)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: info))
+        try FileManager.default.removeItem(at: directory.appendingPathComponent(fileID.uuidString.lowercased()).appendingPathComponent("content.json"))
+        let restarted = OfflineLibrary(directory: directory)
+        let copies = await restarted.copies()
+        XCTAssertTrue(copies.isEmpty)
+    }
+
+    func testMissingStoredPageLeavesShelfOnRestart() async throws {
+        let directory = temporaryDirectory()
+        let info = try readerInfo(mode: "pdf", delivery: "client_full",
+            offline: #"{"kind":"pages","total_pages":3,"max_age_days":30}"#)
+        let library = OfflineLibrary(directory: directory)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: info))
+        let folder = directory.appendingPathComponent(fileID.uuidString.lowercased())
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("pages/2"))
+        let active = await library.copies()
+        XCTAssertTrue(active.isEmpty)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: info))
+        let restored = await library.pageImage(fileID: fileID, page: 2)
+        XCTAssertNotNil(restored)
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("pages/2"))
+        let copies = await OfflineLibrary(directory: directory).copies()
+        XCTAssertTrue(copies.isEmpty)
+    }
+
+    func testSixthAuditStaleRevisionCannotRenewOldBytes() async throws {
+        let clock = TestClock(Date())
+        let library = OfflineLibrary(directory: temporaryDirectory(), now: { clock.now })
+        let info = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":3}"#)
+        func checker(_ version: String) -> StatusStub {
+            StatusStub(statuses: [
+                OfflineFileStatus(id: fileID.uuidString, canSaveOffline: true, canRead: true, updatedAt: version)
+            ])
+        }
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: info), checking: checker("A"))
+        clock.advance(days: 2)
+        let result = try await library.revalidate(using: checker("B"))
+        XCTAssertEqual(result.stale, [fileID])
+        await library.noteOpened(fileID: fileID)
+        _ = try await library.revalidate(using: checker("B"))
+        let stored = await library.copy(fileID: fileID)
+        XCTAssertEqual(stored?.serverUpdatedAt, "A")
+        clock.advance(days: 2)
+        let oldBytes = await library.text(fileID: fileID)
+        XCTAssertNil(oldBytes)
+    }
+
     func testCopyPolicyOnNextOfflineOpen() async throws {
         let saved = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":30}"#)
         let directory = temporaryDirectory()

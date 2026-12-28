@@ -91,7 +91,15 @@ public struct OutboxEntry: Codable, Sendable, Identifiable, Equatable {
     public let idempotencyKey: String
     public let createdAt: Date
     public var attempts: Int
+    public var refused: Bool? = nil
     public let mutation: PendingMutation
+
+    var pendingListTitle: String? {
+        switch mutation {
+        case let .createList(title), let .createListWithWork(title, _, _): return title
+        default: return nil
+        }
+    }
 }
 
 /// A queued position the server declined because it already had a newer
@@ -141,6 +149,7 @@ public actor MutationOutbox {
     private var queue: [OutboxEntry] = []
     private var didLoad = false
     private var isFlushing = false
+    private var sessionGeneration = UUID()
 
     /// `fileURL` nil keeps the queue in memory only (tests, UI tests).
     public init(fileURL: URL?) {
@@ -201,7 +210,12 @@ public actor MutationOutbox {
     ) -> Bool {
         loadIfNeeded()
         let previous = queue
-        if let fileID = mutation.positionFileID {
+        if case let .readingPosition(fileID, _, reached) = mutation {
+            if queue.contains(where: {
+                guard $0.ownerID == ownerID,
+                      case let .readingPosition(id, _, previous) = $0.mutation else { return false }
+                return id == fileID && previous > reached
+            }) { return true }
             queue.removeAll { $0.ownerID == ownerID && $0.mutation.positionFileID == fileID }
         }
         if let id = mutation.renamedListID {
@@ -229,6 +243,14 @@ public actor MutationOutbox {
         persist()
     }
 
+    public func rejectedListTitles(ownerID: UUID) -> [String] {
+        loadIfNeeded()
+        return queue.compactMap {
+            guard $0.ownerID == ownerID, $0.refused == true else { return nil }
+            return $0.pendingListTitle
+        }
+    }
+
     public func hasPausedEdits(ownerID: UUID) -> Bool {
         loadIfNeeded()
         return queue.contains { $0.ownerID == ownerID && $0.attempts >= Self.maximumAttempts }
@@ -242,6 +264,7 @@ public actor MutationOutbox {
             guard retry else { return nil }
             var resumed = entry
             resumed.attempts = 0
+            resumed.refused = nil
             return resumed
         }
         guard persist() else { queue = previous; return false }
@@ -249,6 +272,7 @@ public actor MutationOutbox {
     }
 
     public func clear() {
+        sessionGeneration = UUID()
         loadIfNeeded()
         queue.removeAll()
         persist()
@@ -256,7 +280,7 @@ public actor MutationOutbox {
 
     /// Sends what `ownerID` owes, oldest first. Writes queued by another
     /// account are dropped, never sent. A transient failure stops the flush
-    /// and keeps the rest for next time; a refusal drops that one entry.
+    /// and keeps the rest for next time. Rejected list creations wait for manual resolution.
     public func flush(ownerID: UUID, sender: any MutationSending) async -> OutboxFlushReport {
         loadIfNeeded()
         var report = OutboxFlushReport()
@@ -274,17 +298,21 @@ public actor MutationOutbox {
             persist()
         }
 
-        while let entry = queue.first, entry.ownerID == ownerID, entry.attempts < Self.maximumAttempts {
+        let generation = sessionGeneration
+        while generation == sessionGeneration,
+              let entry = queue.first(where: { $0.refused != true }),
+              entry.ownerID == ownerID, entry.attempts < Self.maximumAttempts {
             do {
                 let delivery = try await sender.deliver(entry.mutation, idempotencyKey: entry.idempotencyKey)
-                // Logout, opt-out or a newer edit may have removed this entry during delivery.
-                guard queue.contains(where: { $0.id == entry.id }) else { continue }
+                guard generation == sessionGeneration else { break }
+                // Refusal applies to the whole account, even after a newer position replaced this one.
                 if delivery == .historyDisabled {
                     report.historyDisabled = true
                     report.superseded.removeAll()
                     clearPositions(ownerID: ownerID)
                     continue
                 }
+                guard queue.contains(where: { $0.id == entry.id }) else { continue }
                 remove(entry.id)
                 report.delivered += 1
                 report.deliveredKeys.insert(entry.idempotencyKey)
@@ -297,7 +325,14 @@ public actor MutationOutbox {
                     bumpAttempts(entry.id)
                     break
                 }
-                remove(entry.id)
+                if entry.pendingListTitle != nil,
+                   let index = queue.firstIndex(where: { $0.id == entry.id }) {
+                    queue[index].attempts = Self.maximumAttempts
+                    queue[index].refused = true
+                    persist()
+                } else {
+                    remove(entry.id)
+                }
                 report.refusals[entry.idempotencyKey] = error.localizedDescription
                 report.dropped += 1
             }
