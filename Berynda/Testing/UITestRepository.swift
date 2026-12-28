@@ -267,6 +267,8 @@ actor UITestRepository: CatalogRepository, ReaderRepository, LibraryRepository {
         return try decode(Self.quickAddedItem)
     }
 
+    private(set) var lastQuickAdd: QuickAddRequest?
+
     func quickAdd(
         workID: UUID?,
         fileID: UUID?,
@@ -274,6 +276,10 @@ actor UITestRepository: CatalogRepository, ReaderRepository, LibraryRepository {
         positionValue: String?,
         pageNumber: Int?
     ) async throws -> BibliographyItem {
+        lastQuickAdd = QuickAddRequest(
+            workID: workID, fileID: fileID, positionType: positionType,
+            positionValue: positionValue, pageNumber: pageNumber
+        )
         guard workID == Self.kobzarWorkID || fileID == Self.readerFileID else {
             throw UITestFixtureError.unsupported
         }

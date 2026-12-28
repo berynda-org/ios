@@ -122,6 +122,14 @@ final class AppEnvironment: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+        account.$profile
+            .map { $0.map { ($0.id, $0.readingHistoryEnabled) } }
+            .removeDuplicates { $0?.0 == $1?.0 && $0?.1 == $1?.1 }
+            .compactMap { $0 }
+            .sink { [weak self] _ in
+                Task { @MainActor in await self?.syncNow() }
+            }
+            .store(in: &cancellables)
         networkMonitor.$status
             .removeDuplicates()
             .filter { $0 == .online }
@@ -131,10 +139,27 @@ final class AppEnvironment: ObservableObject {
             .store(in: &cancellables)
     }
 
-    /// Also called when the app comes back to the foreground.
+    // Coalesce overlapping profile, connectivity and foreground notifications.
+    private var syncing = false
+    private var syncRequested = false
+
     func syncNow() async {
-        let owner = account.state == .authenticated ? account.profile?.id : nil
-        await offline.sync(ownerID: owner)
+        syncRequested = true
+        guard !syncing else { return }
+        syncing = true
+        defer { syncing = false }
+        repeat {
+            syncRequested = false
+            if account.state == .authenticated, account.profile == nil, !account.isBusy {
+                await account.loadProfile()
+            }
+            let owner = account.state == .authenticated ? account.profile?.id : nil
+            if let owner, account.profile?.readingHistoryEnabled == false {
+                await offline.outbox.clearPositions(ownerID: owner)
+                await localReadingPositions.clearAll()
+            }
+            await offline.sync(ownerID: owner)
+        } while syncRequested
     }
 
     static func live(baseURL: URL = AppConfiguration.apiBaseURL) -> AppEnvironment {
@@ -215,13 +240,14 @@ final class AppEnvironment: ObservableObject {
             presentedReader = nil
             catalogPath = [.linkedWork(identifier: slug)]
             tabletCatalogSelection = .linkedWork(identifier: slug)
-        case let .reader(fileID, page, char):
+        case let .reader(fileID, page, char, locator):
             selectedTab = .catalog
             presentedReader = ReaderPresentation(
                 fileID: fileID,
                 fallbackTitle: L("Беринда"),
                 initialPage: page,
-                initialCharOffset: char
+                initialCharOffset: char,
+                initialLocator: locator
             )
         case .confirmEmail, .resetPassword:
             selectedTab = .profile
@@ -233,13 +259,15 @@ final class AppEnvironment: ObservableObject {
         fileID: UUID,
         fallbackTitle: String,
         initialPage: Int? = nil,
-        initialCharOffset: Int? = nil
+        initialCharOffset: Int? = nil,
+        initialLocator: ReadingLocator? = nil
     ) {
         presentedReader = ReaderPresentation(
             fileID: fileID,
             fallbackTitle: fallbackTitle,
             initialPage: initialPage,
-            initialCharOffset: initialCharOffset
+            initialCharOffset: initialCharOffset,
+            initialLocator: initialLocator
         )
     }
 
@@ -280,10 +308,10 @@ final class AppEnvironment: ObservableObject {
         case let .saveCollection(collection):
             result = await library.setCollectionSaved(collection, saved: true)
             successMessage = L("Колекцію додано до бібліотеки.")
-        case let .bookmark(fileID, page, charOffset):
+        case let .bookmark(fileID, page, charOffset, locator):
             // The place is the one captured when the reader tapped, not
             // wherever the reader has scrolled to by the time sign-in ends.
-            result = await library.quickAdd(fileID: fileID, page: page, charOffset: charOffset)
+            result = await library.quickAdd(fileID: fileID, page: page, charOffset: charOffset, locator: locator)
             successMessage = L("Закладку додано до бібліографічного списку.")
         }
 
@@ -312,7 +340,7 @@ enum AuthenticatedAction {
     case saveCollection(PublicCollectionSummary)
     /// `charOffset` is set for a text book: the UTF-16 offset of the place,
     /// with `page` only the page it was on at the time.
-    case bookmark(fileID: UUID, page: Int, charOffset: Int? = nil)
+    case bookmark(fileID: UUID, page: Int?, charOffset: Int? = nil, locator: ReadingLocator? = nil)
 }
 
 enum CatalogDestination: Hashable {
@@ -335,6 +363,7 @@ struct ReaderPresentation: Identifiable, Equatable {
     let initialPage: Int?
     /// A text book's place as a UTF-16 offset into its body (`char`).
     var initialCharOffset: Int? = nil
+    var initialLocator: ReadingLocator? = nil
 }
 
 struct AuthenticationLinkPresentation: Identifiable, Equatable {

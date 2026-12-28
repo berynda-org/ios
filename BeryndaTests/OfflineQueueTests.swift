@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import XCTest
 import BeryndaCore
 @testable import Berynda
@@ -57,6 +60,26 @@ final class OfflineQueueTests: XCTestCase {
         XCTAssertEqual(local?.page, 40)
     }
 
+    func testCreateQueuesExactlyTheKeySentBeforeTimeout() async throws {
+        let fixture = try await makeFixture()
+        let transport = LostResponseTransport()
+        let client = BeryndaAPIClient(
+            baseURL: URL(string: "https://berynda.org/api/v1/")!,
+            transport: transport
+        )
+        let library = LibraryViewModel(
+            repository: LiveLibraryRepository(client: client),
+            account: fixture.account, offline: fixture.offline
+        )
+        let result = await library.createList(title: "  Books  ")
+        XCTAssertEqual(result, .queued)
+        let entries = await fixture.outbox.entries()
+        let key = await transport.key
+        XCTAssertNotNil(key)
+        XCTAssertEqual(entries.first?.idempotencyKey, key)
+        XCTAssertEqual(entries.first?.mutation, .createList(title: "Books"))
+    }
+
     // MARK: - Fixtures
 
     private struct Fixture {
@@ -97,6 +120,14 @@ final class OfflineQueueTests: XCTestCase {
             localPositions: positions
         )
         return Fixture(account: account, positions: positions, outbox: outbox, offline: offline)
+    }
+}
+
+private actor LostResponseTransport: HTTPTransport {
+    private(set) var key: String?
+    func data(for request: URLRequest, maximumBytes: Int) async throws -> (Data, HTTPURLResponse) {
+        key = request.value(forHTTPHeaderField: IdempotencyKey.headerName)
+        throw URLError(.timedOut)
     }
 }
 

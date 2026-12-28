@@ -19,6 +19,7 @@ struct ReaderView: View {
     @AppStorage("reader.textScale") private var storedTextScale = 1.0
     @AppStorage("reader.lineSpacingScale") private var storedLineSpacingScale = 1.0
     @State private var saveMessage: String?
+    private let initialLocator: ReadingLocator?
     private let fallbackTitle: String
     private let library: LibraryViewModel
 
@@ -27,12 +28,14 @@ struct ReaderView: View {
         fallbackTitle: String,
         initialPage: Int? = nil,
         initialCharOffset: Int? = nil,
+        initialLocator: ReadingLocator? = nil,
         repository: any ReaderRepository,
         session: SessionController,
         account: AccountViewModel,
         localPositions: LocalReadingPositionStore,
         library: LibraryViewModel
     ) {
+        self.initialLocator = initialLocator
         self.fallbackTitle = fallbackTitle
         self.library = library
         _account = ObservedObject(wrappedValue: account)
@@ -143,23 +146,25 @@ struct ReaderView: View {
                             // offset of the page on screen, so the bookmark
                             // opens on the same text on any screen and on the
                             // web; the page number goes along for display.
-                            let page = model.currentPage
+                            let locator = model.bookmarkLocator
+                            let page = locator == nil ? model.currentPage : nil
                             let charOffset = model.bookmarkCharOffset
                             let result = await library.quickAdd(
                                 fileID: model.fileID,
                                 page: page,
-                                charOffset: charOffset
+                                charOffset: charOffset,
+                                locator: locator
                             )
                             if result == .signInRequired {
                                 environment.requireAuthentication(
-                                    for: .bookmark(fileID: model.fileID, page: page, charOffset: charOffset)
+                                    for: .bookmark(fileID: model.fileID, page: page, charOffset: charOffset, locator: locator)
                                 )
                             } else {
                                 saveMessage = result.message
                             }
                         }
                     }
-                    .disabled(library.isMutating)
+                    .disabled(library.isMutating || (model.info?.resource == .epub && model.bookmarkLocator == nil))
                     .accessibilityIdentifier("reader.bookmark")
                 }
             }
@@ -284,8 +289,8 @@ struct ReaderView: View {
                             allowsSelection: model.info?.rights.canCopyText == true,
                             textScale: textScale,
                             lineSpacingScale: lineSpacingScale,
-                            anchorOffset: model.isReflowableText ? model.textOffset : nil,
-                            onScroll: model.isReflowableText ? { model.textDidScroll(to: $0) } : nil
+                            anchorOffset: !model.isTextPaged ? model.textOffset : nil,
+                            onScroll: !model.isTextPaged ? { model.textDidScroll(to: $0) } : nil
                         )
                     }
                 case let .pdf(data, tracksDocumentPages):
@@ -325,7 +330,7 @@ struct ReaderView: View {
                         payload: payload,
                         fileID: model.fileID,
                         initialProgressPercent: model.info?.readingPosition?.progressPercent,
-                        initialLocator: model.info?.readingPosition?.locator,
+                        initialLocator: initialLocator ?? model.restoredLocator,
                         allowsCopy: model.info?.rights.canCopyText == true,
                         allowsShare: model.info?.rights.canShare == true,
                         onLocatorChange: { model.publicationDidMove(to: $0) },
@@ -472,7 +477,9 @@ struct ReaderView: View {
         components.scheme = "https"
         components.host = "berynda.org"
         components.path = "/read/\(model.fileID.uuidString.lowercased())"
-        if let offset = model.bookmarkCharOffset {
+        if let locator = model.bookmarkLocator?.encoded() {
+            components.queryItems = [URLQueryItem(name: "locator", value: locator)]
+        } else if let offset = model.bookmarkCharOffset {
             // The web reader's own share-link form for a text book.
             components.queryItems = [URLQueryItem(name: "char", value: String(offset))]
         } else if model.info?.isPagedDocument == true {

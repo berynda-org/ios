@@ -46,6 +46,23 @@ public struct ReadingLocator: Codable, Hashable, Sendable {
         href != nil || totalProgression != nil
     }
 
+    public static func linkValue(_ raw: String) -> ReadingLocator? {
+        guard raw.utf8.count <= 2048 else { return nil }
+        if raw.hasPrefix("e1:") {
+            let parts = raw.split(separator: ":", maxSplits: 2)
+            guard parts.count == 3, let fraction = Double(parts[1]), (0...1).contains(fraction),
+                  let href = String(parts[2]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding,
+                  !href.isEmpty, href.count <= 300 else { return nil }
+            return ReadingLocator(href: href, progression: fraction)
+        }
+        guard let value = decode(from: raw), value.isRestorable else { return nil }
+        if let href = value.href, href.isEmpty || href.count > 300 { return nil }
+        for fraction in [value.progression, value.totalProgression].compactMap({ $0 }) {
+            guard (0...1).contains(fraction) else { return nil }
+        }
+        return value
+    }
+
     public static func decode(from value: String) -> ReadingLocator? {
         guard let data = value.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(ReadingLocator.self, from: data)

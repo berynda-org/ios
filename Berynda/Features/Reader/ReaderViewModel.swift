@@ -67,6 +67,7 @@ final class ReaderViewModel: ObservableObject {
     /// substring rather than another walk over the book.
     private var fullText = ""
     private var textPageRanges: [Range<String.Index>] = []
+    private var serverTextPages: TextPageMap?
     /// Text books open a page at a time, like the web reader; the
     /// continuous scroll stays one tap away.
     @Published private(set) var isTextPaged = true
@@ -86,7 +87,12 @@ final class ReaderViewModel: ObservableObject {
     /// i.e. it declined to record because the reader's history policy is off.
     private var serverDeclinedToRecord = false
     /// Latest position reported by the publication renderer, if any.
-    private var publicationLocator: ReadingLocator?
+    @Published private var publicationLocator: ReadingLocator?
+    private(set) var restoredLocator: ReadingLocator?
+    var bookmarkLocator: ReadingLocator? {
+        guard info?.resource == .epub, let publicationLocator, publicationLocator.isRestorable else { return nil }
+        return publicationLocator
+    }
 
     init(
         fileID: UUID,
@@ -126,6 +132,7 @@ final class ReaderViewModel: ObservableObject {
             }
             info = readerInfo
             let local = await localPositions.position(for: fileID)
+            restoredLocator = readerInfo.readingPosition?.locator ?? local?.locator
             currentPage = restoredPage(from: readerInfo, local: local)
             try await loadContent(for: readerInfo, local: local)
             phase = .loaded
@@ -151,6 +158,7 @@ final class ReaderViewModel: ObservableObject {
             let bounded = min(max(page, 1), textPageCount)
             guard bounded != currentPage else { return }
             currentPage = bounded
+            textOffset = serverTextPages?.startOffset(ofPage: bounded) ?? 0
             refreshVisibleText()
             schedulePositionSave()
             return
@@ -235,8 +243,8 @@ final class ReaderViewModel: ObservableObject {
     var canToggleTextPaging: Bool { supportsTextPaging || isReflowableText }
 
     /// Where a bookmark in a text book points: the offset of the place on
-    /// screen. `nil` for anything with real page numbers.
-    var bookmarkCharOffset: Int? { isReflowableText ? textOffset : nil }
+    /// screen. Server page numbers are retained as display hints.
+    var bookmarkCharOffset: Int? { hasTextBody ? textOffset : nil }
 
     /// Called by the view each time it finishes paginating. The reader stays
     /// on the page holding the same character offset; nothing is saved,
@@ -249,11 +257,11 @@ final class ReaderViewModel: ObservableObject {
 
     /// Called by the continuous text view as the first visible block changes.
     func textDidScroll(to offset: Int) {
-        guard isReflowableText, !isTextPaged else { return }
+        guard hasTextBody, !isTextPaged else { return }
         let bounded = min(max(offset, 0), textLength)
         guard bounded != textOffset else { return }
         textOffset = bounded
-        if let textLayout { currentPage = textLayout.page(containing: bounded) }
+        if let pages = serverTextPages ?? textLayout { currentPage = pages.page(containing: bounded) }
         schedulePositionSave()
     }
 
@@ -416,12 +424,17 @@ final class ReaderViewModel: ObservableObject {
             )
             let restoredOffset = restoredTextOffset(from: info, local: local)
             textOffset = min(max(restoredOffset ?? 0, 0), textLength)
-            if supportsTextPaging, let restoredOffset {
+            if supportsTextPaging {
                 // A `char` place (from the web reader or a char link) opens
                 // on the server page that holds it.
                 let starts = textPageRanges.map { response.body.utf16Offset(of: $0.lowerBound) }
-                currentPage = TextPageMap(pageStarts: starts, textLength: textLength)
-                    .page(containing: restoredOffset)
+                let pages = TextPageMap(pageStarts: starts, textLength: textLength)
+                serverTextPages = pages
+                if let restoredOffset {
+                    currentPage = pages.page(containing: restoredOffset)
+                } else {
+                    textOffset = pages.startOffset(ofPage: currentPage)
+                }
             }
             if isTextPaged, supportsTextPaging {
                 currentPage = min(max(currentPage, 1), textPageRanges.count)
@@ -620,11 +633,16 @@ final class ReaderViewModel: ObservableObject {
         }
         let page = currentPage
         let total = info.totalPages
-        if isReflowableText {
+        if hasTextBody {
             await persistTextPosition(page: page)
             return
         }
-        await localPositions.save(page: page, totalPages: total, for: fileID)
+        if info.resource == .epub {
+            guard let locator = bookmarkLocator else { return }
+            await localPositions.save(page: 1, totalPages: nil, locator: locator, for: fileID)
+        } else {
+            await localPositions.save(page: page, totalPages: total, for: fileID)
+        }
 
         guard await session.state() == .authenticated else { return }
 
@@ -678,7 +696,7 @@ extension ReaderViewModel {
         let offset = textOffset
         await localPositions.save(
             page: page,
-            totalPages: textLayout?.pageCount,
+            totalPages: (serverTextPages ?? textLayout)?.pageCount,
             charOffset: offset,
             for: fileID
         )

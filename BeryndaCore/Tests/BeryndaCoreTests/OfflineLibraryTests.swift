@@ -124,7 +124,7 @@ final class OfflineLibraryTests: XCTestCase {
         ])
         var result = try await library.revalidate(using: checker)
         XCTAssertEqual(result.removed, [other])
-        XCTAssertTrue(result.stale.isEmpty, "The first check only records the version")
+        XCTAssertEqual(result.stale, [fileID], "A legacy copy has no verified baseline")
 
         checker = StatusStub(statuses: [
             OfflineFileStatus(id: fileID.uuidString.lowercased(), canSaveOffline: true, canRead: true, updatedAt: "B"),
@@ -143,6 +143,63 @@ final class OfflineLibraryTests: XCTestCase {
         let relaunched = OfflineLibrary(directory: directory)
         let copies = await relaunched.copies()
         XCTAssertEqual(copies.map(\.title), ["Енеїда"])
+    }
+
+    func testDownloadAndLegacyMigrationStripAccountPosition() async throws {
+        let directory = temporaryDirectory()
+        let info = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":30}"#)
+        XCTAssertNotNil(info.readingPosition)
+        let library = OfflineLibrary(directory: directory)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: info))
+        let url = directory.appendingPathComponent(fileID.uuidString.lowercased()).appendingPathComponent("info.json")
+        let clean = try JSONDecoder().decode(ReaderInfo.self, from: Data(contentsOf: url))
+        XCTAssertNil(clean.readingPosition)
+        // Simulate a copy left on disk by a previous version.
+        try JSONEncoder().encode(info).write(to: url)
+        let reopened = OfflineLibrary(directory: directory)
+        let restored = await reopened.readerInfo(fileID: fileID)
+        XCTAssertNotNil(restored)
+        XCTAssertNil(restored?.readingPosition)
+        XCTAssertNil(try JSONDecoder().decode(ReaderInfo.self, from: Data(contentsOf: url)).readingPosition)
+    }
+
+    func testFailedPageOrManifestDoesNotReplacePreviousCopy() async throws {
+        let directory = temporaryDirectory()
+        let library = OfflineLibrary(directory: directory)
+        let text = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":30}"#)
+        try await library.save(fileID: fileID, from: OfflineSourceStub(info: text))
+        let pages = try readerInfo(mode: "pdf", delivery: "client_full", offline: #"{"kind":"pages","total_pages":2,"max_age_days":30}"#)
+        let staging = directory.appendingPathComponent(".\(fileID.uuidString.lowercased()).partial")
+        for path in ["pages/2", "manifest.json"] {
+            let blocked = staging.appendingPathComponent(path)
+            do {
+                try await library.save(fileID: fileID, from: OfflineSourceStub(info: pages)) { _ in
+                    try? FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+                }
+                XCTFail("Must report the failed write")
+            } catch {}
+            let restored = await OfflineLibrary(directory: directory).text(fileID: fileID)
+            XCTAssertNotNil(restored)
+        }
+    }
+
+    func testFirstRevalidationDetectsChangeAndExpiredOpenCannotExtendLifetime() async throws {
+        let clock = TestClock(Date())
+        let library = OfflineLibrary(directory: temporaryDirectory(), now: { clock.now })
+        let info = try readerInfo(mode: "txt", delivery: "client_full", offline: #"{"kind":"content","max_age_days":1}"#)
+        func checker(_ version: String) -> StatusStub {
+            StatusStub(statuses: [
+                OfflineFileStatus(id: fileID.uuidString, canSaveOffline: true, canRead: true, updatedAt: version)
+            ])
+        }
+        let copy = try await library.save(fileID: fileID, from: OfflineSourceStub(info: info), checking: checker("A"))
+        XCTAssertEqual(copy.serverUpdatedAt, "A")
+        let result = try await library.revalidate(using: checker("B"))
+        XCTAssertEqual(result.stale, [fileID])
+        clock.advance(days: 2)
+        await library.noteOpened(fileID: fileID)
+        let expired = await library.text(fileID: fileID)
+        XCTAssertNil(expired)
     }
 
     // MARK: - Fixtures

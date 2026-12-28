@@ -187,6 +187,7 @@ public actor OfflineLibrary {
     public func save(
         fileID: UUID,
         from source: any ReaderRepository,
+        checking checker: (any OfflineStatusChecking)? = nil,
         progress: @escaping @Sendable (Double) -> Void = { _ in }
     ) async throws -> OfflineCopy {
         loadIfNeeded()
@@ -194,6 +195,15 @@ public actor OfflineLibrary {
         saving.insert(fileID)
         defer { saving.remove(fileID) }
 
+        func revision() async throws -> String? {
+            guard let checker else { return nil }
+            let statuses = try await checker.offlineStatus(fileIDs: [fileID])
+            guard let status = statuses.first(where: { UUID(uuidString: $0.id) == fileID }),
+                  status.canRead, status.canSaveOffline else { throw OfflineSaveError.notAllowed }
+            guard let value = status.updatedAt else { throw OfflineSaveError.notReady }
+            return value
+        }
+        let version = try await revision()
         let info = try await source.info(fileID: fileID)
         guard info.rights.canRead, info.rights.canSaveOffline else { throw OfflineSaveError.notAllowed }
         guard let policy = info.offline else { throw OfflineSaveError.notReady }
@@ -209,7 +219,7 @@ public actor OfflineLibrary {
         func store(_ data: Data, as name: String) throws {
             bytes += Int64(data.count)
             guard bytes <= budget else { throw OfflineSaveError.storageFull }
-            ProtectedStorage.write(data, to: staging.appendingPathComponent(name, isDirectory: false))
+            try ProtectedStorage.write(data, to: staging.appendingPathComponent(name, isDirectory: false))
         }
 
         var totalPages: Int?
@@ -242,7 +252,9 @@ public actor OfflineLibrary {
         }
         try Task.checkCancellation()
 
-        let infoData = try JSONEncoder().encode(info)
+        guard try await revision() == version else { throw OfflineSaveError.notReady }
+        try Task.checkCancellation()
+        let infoData = try Self.publicInfo(JSONEncoder().encode(info))
         try store(infoData, as: "info.json")
         let moment = now()
         let copy = OfflineCopy(
@@ -256,15 +268,19 @@ public actor OfflineLibrary {
             savedAt: moment,
             lastOpenedAt: moment,
             lastValidatedAt: moment,
-            serverUpdatedAt: nil,
+            serverUpdatedAt: version,
             byteCount: bytes,
             needsRefresh: false
         )
-        ProtectedStorage.write(try JSONEncoder().encode(copy), to: staging.appendingPathComponent("manifest.json"))
+        try ProtectedStorage.write(try JSONEncoder().encode(copy), to: staging.appendingPathComponent("manifest.json"))
 
         let destination = folder(for: fileID)
-        try? FileManager.default.removeItem(at: destination)
-        try FileManager.default.moveItem(at: staging, to: destination)
+        let manager = FileManager.default
+        if manager.fileExists(atPath: destination.path) {
+            _ = try manager.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try manager.moveItem(at: staging, to: destination)
+        }
         keepStaging = true
         ProtectedStorage.excludeFromBackup(destination)
         manifests[fileID] = copy
@@ -287,9 +303,9 @@ public actor OfflineLibrary {
     /// The reader-info the copy was saved with, adjusted so a paged copy is
     /// read from its stored page images.
     public func readerInfo(fileID: UUID) -> ReaderInfo? {
-        loadIfNeeded()
-        guard let copy = manifests[fileID],
-              let data = try? Data(contentsOf: folder(for: fileID).appendingPathComponent("info.json"))
+        guard let copy = usableCopy(fileID),
+              let raw = try? Data(contentsOf: folder(for: fileID).appendingPathComponent("info.json")),
+              let data = try? Self.publicInfo(raw)
         else { return nil }
         guard copy.kind == .pages else { return try? JSONDecoder().decode(ReaderInfo.self, from: data) }
         guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
@@ -299,20 +315,30 @@ public actor OfflineLibrary {
         return try? JSONDecoder().decode(ReaderInfo.self, from: adjusted)
     }
 
+    private func usableCopy(_ fileID: UUID) -> OfflineCopy? {
+        loadIfNeeded()
+        guard let copy = manifests[fileID] else { return nil }
+        guard copy.expiresAt() >= now() else {
+            remove(fileID: fileID)
+            return nil
+        }
+        return copy
+    }
+
     public func text(fileID: UUID) -> TextReaderContent? {
-        guard manifests[fileID]?.kind == .content,
+        guard usableCopy(fileID)?.kind == .content,
               let data = try? Data(contentsOf: folder(for: fileID).appendingPathComponent("content.json"))
         else { return nil }
         return try? JSONDecoder().decode(TextReaderContent.self, from: data)
     }
 
     public func epubDocument(fileID: UUID) -> Data? {
-        guard manifests[fileID]?.kind == .content else { return nil }
+        guard usableCopy(fileID)?.kind == .content else { return nil }
         return try? Data(contentsOf: folder(for: fileID).appendingPathComponent("content.epub"))
     }
 
     public func pageImage(fileID: UUID, page: Int) -> Data? {
-        guard manifests[fileID]?.kind == .pages else { return nil }
+        guard usableCopy(fileID)?.kind == .pages else { return nil }
         return try? Data(contentsOf: folder(for: fileID)
             .appendingPathComponent("pages", isDirectory: true)
             .appendingPathComponent(String(page)))
@@ -321,7 +347,7 @@ public actor OfflineLibrary {
     /// Opening a copy restarts its keep-alive window.
     public func noteOpened(fileID: UUID) {
         loadIfNeeded()
-        guard var copy = manifests[fileID] else { return }
+        guard var copy = usableCopy(fileID) else { return }
         copy.lastOpenedAt = now()
         update(copy)
     }
@@ -357,7 +383,7 @@ public actor OfflineLibrary {
             }
             copy.lastValidatedAt = moment
             if let updated = status.updatedAt {
-                if let known = copy.serverUpdatedAt, known != updated {
+                if copy.serverUpdatedAt != updated {
                     copy.needsRefresh = true
                 }
                 copy.serverUpdatedAt = updated
@@ -377,7 +403,16 @@ public actor OfflineLibrary {
     private func update(_ copy: OfflineCopy) {
         manifests[copy.fileID] = copy
         guard let data = try? JSONEncoder().encode(copy) else { return }
-        ProtectedStorage.write(data, to: folder(for: copy.fileID).appendingPathComponent("manifest.json"))
+        try? ProtectedStorage.write(data, to: folder(for: copy.fileID).appendingPathComponent("manifest.json"))
+    }
+
+    // A download can outlive the account that fetched it.
+    private static func publicInfo(_ data: Data) throws -> Data {
+        guard var fields = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        guard fields.removeValue(forKey: "reading_position") != nil else { return data }
+        return try JSONSerialization.data(withJSONObject: fields)
     }
 
     private func loadIfNeeded() {
@@ -399,6 +434,10 @@ public actor OfflineLibrary {
             else {
                 try? fileManager.removeItem(at: entry)
                 continue
+            }
+            let url = entry.appendingPathComponent("info.json")
+            if let raw = try? Data(contentsOf: url), let clean = try? Self.publicInfo(raw), clean != raw {
+                try? ProtectedStorage.write(clean, to: url)
             }
             manifests[copy.fileID] = copy
         }

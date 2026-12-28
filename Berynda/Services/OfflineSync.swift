@@ -42,9 +42,12 @@ final class OfflineSync: ObservableObject {
 
     /// Queues a write for the signed-in account. Without a known account
     /// there is nobody to send it for, so it is not kept.
-    func enqueue(_ mutation: PendingMutation, ownerID: UUID?) async {
-        guard let ownerID else { return }
-        await outbox.enqueue(mutation, ownerID: ownerID)
+    @discardableResult
+    func enqueue(_ mutation: PendingMutation, ownerID: UUID?, key: String = IdempotencyKey.make()) async -> Bool {
+        guard let ownerID else { return false }
+        let saved = await outbox.enqueue(mutation, ownerID: ownerID, idempotencyKey: key)
+        if !saved { saveError = CocoaError(.fileWriteUnknown).localizedDescription }
+        return saved
     }
 
     /// Run on connectivity, on returning to the foreground and after sign-in.
@@ -63,6 +66,8 @@ final class OfflineSync: ObservableObject {
                         totalPages: position.totalPages,
                         for: superseded.fileID
                     )
+                } else if let locator = position.locator {
+                    await localPositions.save(page: 1, totalPages: nil, locator: locator, for: superseded.fileID)
                 } else if position.positionType == "char", let offset = Int(position.positionValue) {
                     // A text book's page depends on the screen; the offset
                     // is the position.
@@ -99,18 +104,20 @@ final class OfflineSync: ObservableObject {
         saveError = nil
         let library = self.library
         let source = self.source
+        let checker = statusChecker
+        let progress: @Sendable (Double) -> Void = { [weak self] fraction in
+            Task { @MainActor [weak self] in
+                guard self?.downloads[fileID] != nil else { return }
+                self?.downloads[fileID] = fraction
+            }
+        }
         downloadTasks[fileID] = Task { @MainActor [weak self] in
             // Pages are fetched one by one through the signed API client, so
             // the save runs in the app; leaving it briefly does not stop it.
             let background = UIApplication.shared.beginBackgroundTask(withName: "offline-save")
             defer { UIApplication.shared.endBackgroundTask(background) }
             do {
-                try await library.save(fileID: fileID, from: source) { fraction in
-                    Task { @MainActor [weak self] in
-                        guard self?.downloads[fileID] != nil else { return }
-                        self?.downloads[fileID] = fraction
-                    }
-                }
+                try await library.save(fileID: fileID, from: source, checking: checker, progress: progress)
             } catch is CancellationError {
             } catch {
                 self?.saveError = error.localizedDescription

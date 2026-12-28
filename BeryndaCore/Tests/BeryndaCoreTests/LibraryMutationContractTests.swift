@@ -24,6 +24,7 @@ private actor ListMutationTransportStub: HTTPTransport {
     func data(for request: URLRequest, maximumBytes: Int) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
         let next = replies.removeFirst()
+        if next.status == 0 { throw URLError(.timedOut) }
         var headers: [String: String] = [:]
         if let contentType = next.contentType {
             headers["Content-Type"] = contentType
@@ -47,6 +48,29 @@ final class LibraryMutationContractTests: XCTestCase {
     // Hex letters on purpose: `uuidString` is upper-case, the API paths are not.
     private let listID = UUID(uuidString: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")!
     private let itemID = UUID(uuidString: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")!
+
+    func testTimedOutCreateReplaysWithSameKeyAfterRestart() async throws {
+        let transport = ListMutationTransportStub(replies: [
+            .init(status: 0, body: Data(), contentType: nil),
+            .init(status: 201, body: Data(#"{"id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","title":"Books","citation_style":"apa","visibility":"private","is_pinned":false,"items":[],"work_count":0}"#.utf8), contentType: "application/json")
+        ])
+        let client = BeryndaAPIClient(baseURL: baseURL, transport: transport)
+        let repo: any LibraryRepository = LiveLibraryRepository(client: client)
+        let key = IdempotencyKey.make()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        do {
+            _ = try await repo.keyed(key).createList(title: "Books")
+            XCTFail("Expected timeout")
+        } catch APIError.transport {
+            await MutationOutbox(fileURL: file).enqueue(.createList(title: "Books"), ownerID: listID, idempotencyKey: key)
+        }
+        let report = await MutationOutbox(fileURL: file).flush(ownerID: listID, sender: LiveMutationSender(client: client))
+        XCTAssertEqual(report.delivered, 1)
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map { $0.value(forHTTPHeaderField: "Idempotency-Key") }, [key, key])
+        XCTAssertEqual(requests.first?.httpBody, requests.last?.httpBody)
+    }
 
     func testListEndpointsUseLowercasedUUIDPaths() {
         XCTAssertEqual(

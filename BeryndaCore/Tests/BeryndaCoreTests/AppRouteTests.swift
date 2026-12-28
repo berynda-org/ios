@@ -2,6 +2,17 @@ import XCTest
 @testable import BeryndaCore
 
 final class AppRouteTests: XCTestCase {
+    func testAndroidAndIOSLocatorLinksOpenTheSamePassage() throws {
+        let id = UUID()
+        let locator = ReadingLocator(href: "chapter 2.xhtml", progression: 0.4)
+        var url = URLComponents(string: "https://berynda.org/read/\(id)")!
+        for (name, value) in [("locator", try XCTUnwrap(locator.encoded())), ("location", "e1:0.400000:chapter+2.xhtml")] {
+            url.queryItems = [URLQueryItem(name: name, value: value)]
+            XCTAssertEqual(AppRoute(url: try XCTUnwrap(url.url)), .reader(fileID: id, page: nil, locator: locator))
+        }
+        XCTAssertNil(ReadingLocator.linkValue(#"{"href":"a","progression":2}"#))
+    }
+
     func testAllowsKnownUniversalLinkHost() {
         XCTAssertEqual(
             AppRoute(url: URL(string: "https://berynda.org/works/eneida")!),

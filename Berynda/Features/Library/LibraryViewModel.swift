@@ -51,12 +51,14 @@ final class LibraryViewModel: ObservableObject {
 
     /// A change that failed only for want of a connection is queued for the
     /// signed-in account instead of lost; anything else is a real failure.
-    private func queueIfOffline(_ error: Error, _ mutation: PendingMutation) async -> SaveResult? {
+    private func queueIfOffline(_ error: Error, key: String, owner: UUID?, _ mutation: PendingMutation) async -> SaveResult? {
         guard let offline,
               (error as? APIError) == .transport,
-              let owner = account.profile?.id
+              let owner, owner == account.profile?.id
         else { return nil }
-        await offline.enqueue(mutation, ownerID: owner)
+        guard await offline.enqueue(mutation, ownerID: owner, key: key) else {
+            return .failed(CocoaError(.fileWriteUnknown).localizedDescription)
+        }
         return .queued
     }
 
@@ -181,7 +183,8 @@ final class LibraryViewModel: ObservableObject {
         workID: UUID? = nil,
         fileID: UUID? = nil,
         page: Int? = nil,
-        charOffset: Int? = nil
+        charOffset: Int? = nil,
+        locator: ReadingLocator? = nil
     ) async -> SaveResult {
         guard account.state == .authenticated else { return .signInRequired }
         guard !isMutating else { return .inProgress }
@@ -196,18 +199,22 @@ final class LibraryViewModel: ObservableObject {
                 return .failed(L("Не вдалося перевірити бібліотечний список."))
             }
         }
-        if isDuplicate(workID: workID, fileID: fileID, page: page, charOffset: charOffset) {
+        if isDuplicate(workID: workID, fileID: fileID, page: page, charOffset: charOffset, locator: locator) {
             return .alreadySaved
         }
-        let position: (type: String, value: String)? = if let charOffset {
+        let position: (type: String, value: String)? = if let locator, let value = locator.encoded() {
+            (type: "locator", value: value)
+        } else if let charOffset {
             (type: "char", value: String(charOffset))
         } else if let page {
             (type: "page", value: String(page))
         } else {
             nil
         }
+        let key = IdempotencyKey.make()
+        let owner = account.profile?.id
         do {
-            _ = try await repository.quickAdd(
+            _ = try await repository.keyed(key).quickAdd(
                 workID: workID,
                 fileID: fileID,
                 positionType: position?.type,
@@ -224,7 +231,7 @@ final class LibraryViewModel: ObservableObject {
                 positionValue: position?.value,
                 pageNumber: page
             )
-            if let queued = await queueIfOffline(error, .quickAdd(request)) { return queued }
+            if let queued = await queueIfOffline(error, key: key, owner: owner, .quickAdd(request)) { return queued }
             return .failed(error.localizedDescription)
         }
     }
@@ -246,12 +253,14 @@ final class LibraryViewModel: ObservableObject {
         if list?.items.contains(where: { $0.work == workID && $0.file == nil }) == true {
             return .alreadySaved
         }
+        let key = IdempotencyKey.make()
+        let owner = account.profile?.id
         do {
-            _ = try await repository.addWork(workID, toList: listID)
+            _ = try await repository.keyed(key).addWork(workID, toList: listID)
             await reload()
             return .saved
         } catch {
-            if let queued = await queueIfOffline(error, .addWork(listID: listID, workID: workID)) { return queued }
+            if let queued = await queueIfOffline(error, key: key, owner: owner, .addWork(listID: listID, workID: workID)) { return queued }
             return .failed(error.localizedDescription)
         }
     }
@@ -293,12 +302,14 @@ final class LibraryViewModel: ObservableObject {
         }
         isMutating = true
         defer { isMutating = false }
+        let key = IdempotencyKey.make()
+        let owner = account.profile?.id
         do {
-            _ = try await repository.createList(title: clean)
+            _ = try await repository.keyed(key).createList(title: clean)
             await reload()
             return .saved
         } catch {
-            if let queued = await queueIfOffline(error, .createList(title: clean)) { return queued }
+            if let queued = await queueIfOffline(error, key: key, owner: owner, .createList(title: clean)) { return queued }
             // The list may exist even though the response could not be read.
             await reload()
             return .failed(error.localizedDescription)
@@ -325,12 +336,14 @@ final class LibraryViewModel: ObservableObject {
         }
         isMutating = true
         defer { isMutating = false }
+        let key = IdempotencyKey.make()
+        let owner = account.profile?.id
         do {
-            _ = try await repository.renameList(id: id, title: clean)
+            _ = try await repository.keyed(key).renameList(id: id, title: clean)
             await reload()
             return .saved
         } catch {
-            if let queued = await queueIfOffline(error, .renameList(id: id, title: clean)) { return queued }
+            if let queued = await queueIfOffline(error, key: key, owner: owner, .renameList(id: id, title: clean)) { return queued }
             return .failed(error.localizedDescription)
         }
     }
@@ -340,12 +353,14 @@ final class LibraryViewModel: ObservableObject {
         guard !isMutating else { return .inProgress }
         isMutating = true
         defer { isMutating = false }
+        let key = IdempotencyKey.make()
+        let owner = account.profile?.id
         do {
-            try await repository.deleteList(id: id)
+            try await repository.keyed(key).deleteList(id: id)
             await reload()
             return .removed
         } catch {
-            if let queued = await queueIfOffline(error, .deleteList(id: id)) { return queued }
+            if let queued = await queueIfOffline(error, key: key, owner: owner, .deleteList(id: id)) { return queued }
             return .failed(error.localizedDescription)
         }
     }
@@ -355,22 +370,27 @@ final class LibraryViewModel: ObservableObject {
         guard !isMutating else { return .inProgress }
         isMutating = true
         defer { isMutating = false }
+        let key = IdempotencyKey.make()
+        let owner = account.profile?.id
         do {
-            try await repository.removeItem(listID: listID, itemID: itemID)
+            try await repository.keyed(key).removeItem(listID: listID, itemID: itemID)
             await reload()
             return .removed
         } catch {
-            if let queued = await queueIfOffline(error, .removeItem(listID: listID, itemID: itemID)) { return queued }
+            if let queued = await queueIfOffline(error, key: key, owner: owner, .removeItem(listID: listID, itemID: itemID)) { return queued }
             return .failed(error.localizedDescription)
         }
     }
 
-    private func isDuplicate(workID: UUID?, fileID: UUID?, page: Int?, charOffset: Int?) -> Bool {
+    private func isDuplicate(workID: UUID?, fileID: UUID?, page: Int?, charOffset: Int?, locator: ReadingLocator?) -> Bool {
         guard case let .loaded(_, lists, _) = state else { return false }
         return lists.flatMap(\.items).contains { item in
             if let fileID, item.file == fileID {
                 // A text bookmark is the same place only at the same offset:
                 // its page number differs from screen to screen.
+                if let locator {
+                    return item.positionType == "locator" && item.positionValue.flatMap(ReadingLocator.linkValue) == locator
+                }
                 if let charOffset {
                     return item.positionType == "char" && item.positionValue == String(charOffset)
                 }

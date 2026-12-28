@@ -1,6 +1,7 @@
 import Foundation
 
 public protocol LibraryRepository: Sendable {
+    func keyed(_ key: String) -> any LibraryRepository
     func continueReading(limit: Int) async throws -> ContinueReadingResponse
     func bibliographyLists() async throws -> [BibliographyList]
     func createList(title: String) async throws -> BibliographyList
@@ -28,7 +29,20 @@ public protocol LibraryRepository: Sendable {
     func setCollectionSaved(slug: String, saved: Bool) async throws
 }
 
+public extension LibraryRepository {
+    // In-memory repositories have no HTTP request to key.
+    func keyed(_ key: String) -> any LibraryRepository { self }
+}
+
 public struct LiveLibraryRepository: LibraryRepository {
+    private var requestKey: String?
+
+    public func keyed(_ key: String) -> any LibraryRepository {
+        var scoped = self
+        scoped.requestKey = key
+        return scoped
+    }
+
     private let client: BeryndaAPIClient
 
     public init(client: BeryndaAPIClient) {
@@ -48,7 +62,7 @@ public struct LiveLibraryRepository: LibraryRepository {
     // writing twice. The keyed variants are what the outbox replays.
 
     public func createList(title: String) async throws -> BibliographyList {
-        try await createList(title: title, idempotencyKey: IdempotencyKey.make())
+        try await createList(title: title, idempotencyKey: requestKey ?? IdempotencyKey.make())
     }
 
     public func createList(title: String, idempotencyKey: String) async throws -> BibliographyList {
@@ -61,7 +75,7 @@ public struct LiveLibraryRepository: LibraryRepository {
     }
 
     public func renameList(id: UUID, title: String) async throws -> BibliographyList {
-        try await renameList(id: id, title: title, idempotencyKey: IdempotencyKey.make())
+        try await renameList(id: id, title: title, idempotencyKey: requestKey ?? IdempotencyKey.make())
     }
 
     public func renameList(id: UUID, title: String, idempotencyKey: String) async throws -> BibliographyList {
@@ -76,7 +90,7 @@ public struct LiveLibraryRepository: LibraryRepository {
     }
 
     public func deleteList(id: UUID) async throws {
-        try await deleteList(id: id, idempotencyKey: IdempotencyKey.make())
+        try await deleteList(id: id, idempotencyKey: requestKey ?? IdempotencyKey.make())
     }
 
     public func deleteList(id: UUID, idempotencyKey: String) async throws {
@@ -88,7 +102,7 @@ public struct LiveLibraryRepository: LibraryRepository {
     }
 
     public func removeItem(listID: UUID, itemID: UUID) async throws {
-        try await removeItem(listID: listID, itemID: itemID, idempotencyKey: IdempotencyKey.make())
+        try await removeItem(listID: listID, itemID: itemID, idempotencyKey: requestKey ?? IdempotencyKey.make())
     }
 
     public func removeItem(listID: UUID, itemID: UUID, idempotencyKey: String) async throws {
@@ -100,7 +114,7 @@ public struct LiveLibraryRepository: LibraryRepository {
     }
 
     public func addWork(_ workID: UUID, toList listID: UUID) async throws -> BibliographyItem {
-        try await addWork(workID, toList: listID, idempotencyKey: IdempotencyKey.make())
+        try await addWork(workID, toList: listID, idempotencyKey: requestKey ?? IdempotencyKey.make())
     }
 
     public func addWork(_ workID: UUID, toList listID: UUID, idempotencyKey: String) async throws -> BibliographyItem {
@@ -127,7 +141,7 @@ public struct LiveLibraryRepository: LibraryRepository {
                 positionValue: positionValue,
                 pageNumber: pageNumber
             ),
-            idempotencyKey: IdempotencyKey.make()
+            idempotencyKey: requestKey ?? IdempotencyKey.make()
         )
     }
 

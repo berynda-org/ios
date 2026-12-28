@@ -9,6 +9,26 @@ final class MutationOutboxTests: XCTestCase {
     private let owner = UUID(uuidString: "99999999-9999-9999-9999-999999999999")!
     private let fileID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
 
+    func testUnwritableQueueNeverAcknowledgesAnEdit() async throws {
+        let blocker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: blocker)
+        defer { try? FileManager.default.removeItem(at: blocker) }
+        let queue = MutationOutbox(fileURL: blocker.appendingPathComponent("queue"))
+        let saved = await queue.enqueue(.createList(title: "Lost"), ownerID: owner)
+        XCTAssertFalse(saved)
+        let pending = await queue.entries()
+        XCTAssertTrue(pending.isEmpty)
+    }
+
+    func testDisablingHistoryRetainsPendingLists() async {
+        let queue = MutationOutbox(fileURL: nil)
+        await queue.enqueue(position(page: 5), ownerID: owner)
+        await queue.enqueue(.createList(title: "Books"), ownerID: owner)
+        await queue.clearPositions(ownerID: owner)
+        let entries = await queue.entries()
+        XCTAssertEqual(entries.map(\.mutation), [.createList(title: "Books")])
+    }
+
     func testOnlyTheLatestPositionPerFileIsKept() async {
         let outbox = MutationOutbox(fileURL: nil)
         await outbox.enqueue(position(page: 3), ownerID: owner)

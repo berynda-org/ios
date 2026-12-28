@@ -38,6 +38,7 @@ struct ContentView: View {
                 fallbackTitle: presentation.fallbackTitle,
                 initialPage: presentation.initialPage,
                 initialCharOffset: presentation.initialCharOffset,
+                initialLocator: presentation.initialLocator,
                 repository: environment.readerRepository,
                 session: environment.session,
                 account: environment.account,

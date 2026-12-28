@@ -131,13 +131,15 @@ public actor MutationOutbox {
         return queue
     }
 
+    @discardableResult
     public func enqueue(
         _ mutation: PendingMutation,
         ownerID: UUID,
         idempotencyKey: String = IdempotencyKey.make(),
         now: Date = Date()
-    ) {
+    ) -> Bool {
         loadIfNeeded()
+        let previous = queue
         if let fileID = mutation.positionFileID {
             queue.removeAll { $0.ownerID == ownerID && $0.mutation.positionFileID == fileID }
         }
@@ -149,11 +151,20 @@ public actor MutationOutbox {
             attempts: 0,
             mutation: mutation
         ))
+        guard persist() else {
+            queue = previous
+            return false
+        }
+        return true
+    }
+
+    /// The history preference does not apply to explicit list edits.
+    public func clearPositions(ownerID: UUID) {
+        loadIfNeeded()
+        queue.removeAll { $0.ownerID == ownerID && $0.mutation.positionFileID != nil }
         persist()
     }
 
-    /// Forgets every queued write: on sign-out, account deletion or a switch
-    /// to another account.
     public func clear() {
         loadIfNeeded()
         queue.removeAll()
@@ -180,7 +191,7 @@ public actor MutationOutbox {
             persist()
         }
 
-        while let entry = queue.first {
+        while let entry = queue.first, entry.ownerID == ownerID {
             do {
                 let delivery = try await sender.deliver(entry.mutation, idempotencyKey: entry.idempotencyKey)
                 remove(entry.id)
@@ -239,14 +250,21 @@ public actor MutationOutbox {
         queue = (try? JSONDecoder().decode([OutboxEntry].self, from: data)) ?? []
     }
 
-    private func persist() {
-        guard let fileURL else { return }
-        if queue.isEmpty {
-            try? FileManager.default.removeItem(at: fileURL)
-            return
+    @discardableResult
+    private func persist() -> Bool {
+        guard let fileURL else { return true }
+        do {
+            if queue.isEmpty {
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    try FileManager.default.removeItem(at: fileURL)
+                }
+            } else {
+                try ProtectedStorage.write(JSONEncoder().encode(queue), to: fileURL)
+            }
+            return true
+        } catch {
+            return false
         }
-        guard let data = try? JSONEncoder().encode(queue) else { return }
-        ProtectedStorage.write(data, to: fileURL)
     }
 }
 
@@ -254,13 +272,13 @@ public actor MutationOutbox {
 /// the device is locked where the platform supports it, and kept out of
 /// backups.
 enum ProtectedStorage {
-    static func write(_ data: Data, to url: URL) {
+    static func write(_ data: Data, to url: URL) throws {
         let directory = url.deletingLastPathComponent()
         prepareDirectory(directory)
         #if os(iOS)
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         #else
-        try? data.write(to: url, options: [.atomic])
+        try data.write(to: url, options: [.atomic])
         #endif
         excludeFromBackup(url)
     }

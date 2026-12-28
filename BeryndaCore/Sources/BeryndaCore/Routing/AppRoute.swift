@@ -4,7 +4,7 @@ public enum AppRoute: Equatable, Hashable, Sendable {
     case work(slug: String)
     /// `char` is a UTF-16 offset into a text book's body, the unit the web
     /// reader writes into `?char=` share links.
-    case reader(fileID: UUID, page: Int?, char: Int? = nil)
+    case reader(fileID: UUID, page: Int?, char: Int? = nil, locator: ReadingLocator? = nil)
     case confirmEmail(token: String)
     case resetPassword(uid: String, token: String)
 
@@ -50,7 +50,17 @@ public enum AppRoute: Equatable, Hashable, Sendable {
             guard let id = UUID(uuidString: parts[1]) else { return nil }
             guard let page = Self.readerPage(from: url) else { return nil }
             guard let char = Self.readerCharOffset(from: url) else { return nil }
-            self = .reader(fileID: id, page: page, char: char)
+            let locations = (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                .filter { $0.name == "locator" || $0.name == "location" }
+            let locator: ReadingLocator?
+            if locations.isEmpty {
+                locator = nil
+            } else {
+                guard locations.count == 1, let raw = locations.first?.value,
+                      let parsed = ReadingLocator.linkValue(raw) else { return nil }
+                locator = parsed
+            }
+            self = .reader(fileID: id, page: page, char: char, locator: locator)
         default:
             return nil
         }

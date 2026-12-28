@@ -117,7 +117,8 @@ private struct LibraryContent: View {
                                 fileID: item.fileID,
                                 fallbackTitle: item.workTitle ?? L("Без назви"),
                                 initialPage: item.positionType == "page" ? Int(item.positionValue) : nil,
-                                initialCharOffset: item.positionType == "char" ? Int(item.positionValue) : nil
+                                initialCharOffset: item.positionType == "char" ? Int(item.positionValue) : nil,
+                                initialLocator: item.positionType == "locator" ? ReadingLocator.linkValue(item.positionValue) : nil
                             )
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
@@ -154,7 +155,8 @@ private struct LibraryContent: View {
                                         fileID: fileID,
                                         fallbackTitle: item.workTitle ?? list.title,
                                         initialPage: charOffset == nil ? item.pageNumber : nil,
-                                        initialCharOffset: charOffset
+                                        initialCharOffset: charOffset,
+                                        initialLocator: item.positionType == "locator" ? item.positionValue.flatMap(ReadingLocator.linkValue) : nil
                                     )
                                 } else if let slug = item.workSlug {
                                     environment.selectedTab = .catalog

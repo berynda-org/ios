@@ -189,6 +189,17 @@ final class TextReaderPagingTests: XCTestCase {
             return XCTFail("Expected text content")
         }
         XCTAssertEqual(page, "Сторінка друга. ")
+        XCTAssertEqual(model.bookmarkCharOffset, 20)
+        model.selectPage(3)
+        await model.flushPosition()
+        let writes = await repository.saves
+        XCTAssertEqual(writes.last?.type, "char")
+        XCTAssertEqual(writes.last?.value, "32")
+        model.setTextPaged(false)
+        model.textDidScroll(to: 18)
+        XCTAssertEqual(model.bookmarkCharOffset, 18)
+        model.setTextPaged(true)
+        XCTAssertEqual(model.currentPage, 2)
     }
 
     func testContinuousModeKeepsTheOffsetAndSavesTheScrolledPlace() async throws {
